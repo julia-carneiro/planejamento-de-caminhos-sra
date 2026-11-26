@@ -12,7 +12,7 @@ from identificar_formas import (abrir_camera, detectar_robo, detectar_obstaculos
                                 obstaculos_fora_da_mesa, escala_pela_mesa)
 from calibracao import calibrar_camera, pixel_para_real
 from planejamento import (build_grid, plan_on_grid, subdivide, plan_on_quadtree,
-                          simplificar_caminho, limitar_waypoints,
+                          limitar_waypoints,
                           converter_caminho_para_waypoints)
 import RF_High_Level_Position_Control_TEC220 as rf
 
@@ -32,7 +32,6 @@ FATOR_ODOMETRIA = 0.60 / 0.80
 
 destino_pixel = None
 inicio_pixel = None
-
 
 def capturar_clique(event, x, y, flags, param):
     global destino_pixel, inicio_pixel
@@ -67,6 +66,13 @@ def executar_com_plot_vivo(runner, timeout_s=TIMEOUT_MISSAO_S, print_s=0.5):
 
 
 def enviar_para_robo(waypoints, porta, baud, theta_inicial=0.0):
+    """
+    Protocolo novo (firmware de baixo nível, controle de posição no PC):
+      <Z,x,y,th>     redefine a pose (origem = posição atual do robô)
+      <V,v,w>        referência de velocidade enviada a 100 Hz pelo RobotRunner
+      <P>            parada ao final / em erro
+    O robô transmite <O,x,y,th,v,w,t_ms> (~100 Hz), usado na malha fechada.
+    """
     def normalizar(wp):
         x, y, th = float(wp[0]), float(wp[1]), float(wp[2])
         return x, y, (th + 180.0) % 360.0 - 180.0
@@ -129,7 +135,6 @@ def _desenhar(frame, inicio, destino):
         cv2.circle(tela, destino, 8, (0, 0, 255), -1)
     cv2.imshow("Camera / Imagem", tela)
     return cv2.waitKey(1) & 0xFF
-
 
 def interface_captura():
     global destino_pixel, inicio_pixel
@@ -215,9 +220,7 @@ def main():
         px_por_m = calibrar_camera(frame, escala_mesa=escala_mesa, recalibrar="--recalibrar" in sys.argv)
         if px_por_m is not None:
             print(f"Escala usada: {px_por_m / 100:.2f} px/cm")
-            caminho = simplificar_caminho(caminho_qt, obstaculos)
-            print(f"Caminho simplificado: {len(caminho_qt)} -> {len(caminho)} pontos")
-            caminho = limitar_waypoints(caminho, max_pts=MAX_WAYPOINTS + 1)
+            caminho = limitar_waypoints(caminho_qt, max_pts=MAX_WAYPOINTS + 1)
             caminho_metros = pixel_para_real(caminho, px_por_m, origem=start, frente=FRENTE_ROBO_TELA)
             caminho_metros = [(x * FATOR_ODOMETRIA, y * FATOR_ODOMETRIA) for x, y in caminho_metros]
             waypoints = converter_caminho_para_waypoints(caminho_metros)

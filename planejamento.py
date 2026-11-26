@@ -7,54 +7,23 @@ from matplotlib.transforms import Bbox
 def _caminhos(obstacles):
     return [Path(np.vstack([poly, poly[:1]]), closed=True) for poly in obstacles]
 
-
 def _bboxes(obstacles):
     if not obstacles:
         return np.empty((0, 4))
     return np.array([[p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max()]
                      for p in obstacles])
 
-
 def point_in_polygon(pt, poly):
     return Path(poly).contains_point(pt)
 
-
 def point_in_any_polygon(pt, obstacles):
     return any(point_in_polygon(pt, poly) for poly in obstacles)
-
-
-def _segmento_livre(p, q, paths, caixas):
-    seg = Path([p, q])
-    sx0, sx1 = min(p[0], q[0]), max(p[0], q[0])
-    sy0, sy1 = min(p[1], q[1]), max(p[1], q[1])
-    for path, (bx0, by0, bx1, by1) in zip(paths, caixas):
-        if sx1 < bx0 or sx0 > bx1 or sy1 < by0 or sy0 > by1:
-            continue
-        if path.intersects_path(seg, filled=True):
-            return False
-    return True
-
-def simplificar_caminho(caminho, obstacles):
-    if not caminho or len(caminho) <= 2:
-        return caminho
-    paths, caixas = _caminhos(obstacles), _bboxes(obstacles)
-    saida = [caminho[0]]
-    i, n = 0, len(caminho)
-    while i < n - 1:
-        j = n - 1
-        while j > i + 1 and not _segmento_livre(caminho[i], caminho[j], paths, caixas):
-            j -= 1
-        saida.append(caminho[j])
-        i = j
-    return saida
-
 
 def limitar_waypoints(caminho, max_pts=10):
     if not caminho or len(caminho) <= max_pts:
         return caminho
     indices = np.linspace(0, len(caminho) - 1, max_pts).round().astype(int)
     return [caminho[i] for i in indices]
-
 
 def converter_caminho_para_waypoints(caminho_metros, theta_final=0.0):
     waypoints = []
@@ -83,10 +52,8 @@ def build_grid(bounds, obstacles, resolution=0.1):
     grid[ocupado.reshape(nx, ny)] = 1
     return grid
 
-
 _VIZ_8 = [(-1, -1, math.sqrt(2)), (-1, 0, 1.0), (-1, 1, math.sqrt(2)), (0, -1, 1.0),
           (0, 1, 1.0), (1, -1, math.sqrt(2)), (1, 0, 1.0), (1, 1, math.sqrt(2))]
-
 
 def plan_on_grid(grid, start, goal, resolution=0.1, bounds=None):
     xmin, ymin = (bounds[0], bounds[1]) if bounds is not None else (0.0, 0.0)
@@ -133,6 +100,7 @@ def plan_on_grid(grid, start, goal, resolution=0.1, bounds=None):
         caminho.append((xmin + (no[0] + 0.5) * resolution, ymin + (no[1] + 0.5) * resolution))
         no = pai[no]
     return caminho[::-1]
+
 
 def _cell_intersects(cell, paths, caixas):
     x0, y0, x1, y1 = cell
