@@ -1,6 +1,7 @@
 import sys
 import math
 import time
+import threading
 import cv2
 import matplotlib
 matplotlib.use('TkAgg')
@@ -11,16 +12,18 @@ from identificar_formas import (abrir_camera, detectar_robo, detectar_obstaculos
                                 obstaculos_fora_da_mesa, escala_pela_mesa)
 from calibracao import calibrar_camera, pixel_para_real
 from planejamento import (build_grid, plan_on_grid, subdivide, plan_on_quadtree,
-                          limitar_waypoints, converter_caminho_para_waypoints)
-import Remote_Position_Control_TEC220 as rpc
+                          simplificar_caminho, limitar_waypoints,
+                          converter_caminho_para_waypoints)
+import RF_High_Level_Position_Control_TEC220 as rf
 
 RESOLUCAO = 15
 MAX_DEPTH = 7
-PORTA_SERIAL = "COM5"
-BAUD_RATE = 57600
+PORTA_SERIAL = rf.DEFAULT_PORT      # porta do adaptador RF (env RF_PORT, padrão COM14)
+BAUD_RATE = rf.DEFAULT_BAUD         # env RF_BAUD, padrão 57600
+TIMEOUT_MISSAO_S = 120.0
 TESTE_SEM_ROBO = False
 MAX_WAYPOINTS = 10
-RAIO_ROBO_PX = 20
+RAIO_ROBO_PX = 30
 RAIO_EXCLUSAO_ROBO_PX = 60 # contornos dentro desse raio do robô são ignorados como obstáculo
 THETA_INICIAL = 0.0
 # Para onde a FRENTE do robô aponta na imagem ao iniciar, (u, v): (-1,0)=esquerda, (0,-1)=cima, (1,0)=direita
@@ -38,40 +41,35 @@ def capturar_clique(event, x, y, flags, param):
     elif event == cv2.EVENT_RBUTTONDOWN:
         inicio_pixel = (x, y)
 
-def monitorar_ate_parar(ser, poll_s=0.5, timeout_s=120.0, leituras_paradas=3, n_waypoints=None):
+def _formatar_odom(o):
+    return (f"x={o.x:+.3f}  y={o.y:+.3f}  th={o.th_deg:+7.2f}°  "
+            f"v={o.v:+.3f} m/s  w={math.degrees(o.w):+6.2f} °/s")
+
+
+def executar_com_plot_vivo(runner, timeout_s=TIMEOUT_MISSAO_S, print_s=0.5):
+    resultado = {"ok": False}
+    th = threading.Thread(target=lambda: resultado.update(ok=runner.run_loop(timeout_s=timeout_s)),
+                          name="hlc", daemon=True)
     t0 = time.time()
-    paradas, ultima = 0, None
-    while time.time() - t0 < timeout_s:
-        t = rpc.get_telemetry(ser)
-        if t is not None:
-            ultima = t
-            print(f"  [{time.time() - t0:5.1f}s] {rpc.format_telemetry(t)}")
-            if t["state"] not in (0, 1) and abs(t["v"]) < 0.01:
-                paradas += 1
-                if paradas >= leituras_paradas:
-                    if n_waypoints is not None and t["wp"] < n_waypoints - 1:
-                        print(f"  Aviso: firmware em DONE no wp={t['wp']} de {n_waypoints - 1}; "
-                              f"missão encerrou antes do último waypoint.")
-                    return True, ultima
-            else:
-                paradas = 0
-        plt.pause(poll_s)  # mantém a janela do plot viva durante o monitoramento
-    return False, ultima
+    th.start()
+    try:
+        while th.is_alive():
+            plt.pause(print_s)
+            if runner.last_odom is not None:
+                print(f"  [{time.time() - t0:5.1f}s] {_formatar_odom(runner.last_odom)}")
+    except KeyboardInterrupt:
+        print("\n[HLC] interrompido pelo usuário.")
+        runner.running = False
+    finally:
+        runner.running = False      # run_loop envia <V,0,0> ao sair
+        th.join(timeout=2.0)
+    return resultado["ok"], runner.last_odom
 
 
 def enviar_para_robo(waypoints, porta, baud, theta_inicial=0.0):
-    """
-    Protocolo do firmware:
-      <C>            zera a lista
-      <O,x,y,th>     define a pose inicial (origem = posição do robô)
-      <A,x,y,th>     um waypoint por comando
-      <R>            liga + auto-equilíbrio + navega
-    x,y em metros (3 casas); th em graus (1 casa).
-    """
     def normalizar(wp):
         x, y, th = float(wp[0]), float(wp[1]), float(wp[2])
-        th = (th + 180.0) % 360.0 - 180.0
-        return round(x, 3), round(y, 3), round(th, 1)
+        return x, y, (th + 180.0) % 360.0 - 180.0
 
     pts = [normalizar(wp) for wp in waypoints]
     if len(pts) < 2:
@@ -81,52 +79,47 @@ def enviar_para_robo(waypoints, porta, baud, theta_inicial=0.0):
     inicio, alvos = pts[0], pts[1:]   # o 1º ponto é a posição atual do robô
 
     if TESTE_SEM_ROBO:
-        print("\n[MODO TESTE] Mensagens que seriam enviadas:")
-        print("  <C>")
-        print(f"  <O,{inicio[0]:.3f},{inicio[1]:.3f},{theta_inicial:.1f}>")
-        for x, y, th in alvos:
-            print(f"  <A,{x:.3f},{y:.3f},{th:.1f}>")
-        print("  <R>")
+        print("\n[MODO TESTE] Pose inicial e waypoints do controlador em alto nível:")
+        print(f"  <Z,{inicio[0]:.4f},{inicio[1]:.4f},{theta_inicial:.2f}>")
+        for i, (x, y, th) in enumerate(alvos):
+            print(f"  WP {i}: x={x:.3f} y={y:.3f} th={th:.1f}°")
+        print("  ... <V,v,w> a 100 Hz até o último waypoint, depois <V,0,0> e <P>")
         return
 
     try:
-        ser = rpc.connect(port=porta, baud=baud)
-        try:
-            print(f"<C> -> {rpc.stop(ser)}")
+        ser, rx_q, running, t_rx = rf.connect(porta, baud)
+    except Exception as e:
+        print(f"Não consegui abrir {porta} @ {baud}: {e}")
+        return
 
-            resp = rpc.set_pose(ser, inicio[0], inicio[1], theta_inicial)
-            print(f"<O> -> {resp}")
-            if resp is None or not resp.startswith("<OK"):
-                print("Falha ao redefinir a pose.")
-                return
+    try:
+        if not rf.handshake(ser, rx_q):
+            print("[AVISO] Handshake <E> sem resposta. Tentando mesmo assim...")
 
-            for i, (x, y, th) in enumerate(alvos):
-                resp = rpc.add_waypoint(ser, x, y, th)
-                print(f"<A> WP {i}: x={x:.3f} y={y:.3f} th={th:.1f} -> {resp}")
-                if resp is None or not resp.startswith("<OK"):
-                    print(f"Falha ao enviar waypoint {i}.")
-                    return
+        resp = rf.set_pose(ser, rx_q, inicio[0], inicio[1], theta_inicial)
+        print(f"<Z> -> {resp}")
+        if resp is None or not resp.startswith("<OK"):
+            print("Falha ao redefinir a pose.")
+            return
+        rf.drain_odom(rx_q)          # descarta odometria anterior ao reset
 
-            lista = rpc.list_waypoints(ser)
-            print(f"<L> -> robô tem {0 if lista is None else len(lista)} waypoints (enviados: {len(alvos)})")
-            if lista is None or len(lista) != len(alvos):
-                print("Lista do robô difere da enviada; abortando.")
-                return
+        runner = rf.RobotRunner(ser, rx_q)
+        runner.enqueue(alvos)
+        print(f"[HLC] {len(alvos)} waypoint(s), controle a 100 Hz...")
+        concluido, ultima = executar_com_plot_vivo(runner)
 
-            ok, resp, msg = rpc.start(ser, wait_auto_eq=True)
-            print(f"<R> -> {resp} ({msg})")
-            if not ok:
-                return
-
-            concluido, ultima = monitorar_ate_parar(ser, n_waypoints=len(alvos))
-            print("Status da missao:", "missão concluída" if concluido else "timeout de monitoramento")
-            if ultima is not None:
-                print(f"Posicao final (odometria): x={ultima['x']:+.3f} m  y={ultima['y']:+.3f} m  "
-                      f"th={ultima['th_deg']:+.1f} graus")
-        finally:
-            ser.close()
+        print("Status da missao:", "missão concluída" if concluido else "timeout/interrompida")
+        if ultima is not None:
+            print(f"Posicao final (odometria): x={ultima.x:+.3f} m  y={ultima.y:+.3f} m  "
+                  f"th={ultima.th_deg:+.1f} graus")
     except Exception as e:
         print(f"Falha na comunicacao serial: {e}")
+    finally:
+        try:
+            rf.send_v(ser, 0.0, 0.0)
+            print(f"<P> -> {rf.stop(ser, rx_q)}")
+        finally:
+            rf.close(ser, running, t_rx)
 
 def _desenhar(frame, inicio, destino):
     tela = frame.copy()
@@ -217,12 +210,14 @@ def main():
     tree = subdivide(bounds, obstaculos, MAX_DEPTH)
     caminho_qt, folhas_livres = plan_on_quadtree(tree, obstaculos, start, goal)
 
-    waypoints = None
+    waypoints, caminho = None, None
     if caminho_qt:
         px_por_m = calibrar_camera(frame, escala_mesa=escala_mesa, recalibrar="--recalibrar" in sys.argv)
         if px_por_m is not None:
             print(f"Escala usada: {px_por_m / 100:.2f} px/cm")
-            caminho = limitar_waypoints(caminho_qt, max_pts=MAX_WAYPOINTS + 1)
+            caminho = simplificar_caminho(caminho_qt, obstaculos)
+            print(f"Caminho simplificado: {len(caminho_qt)} -> {len(caminho)} pontos")
+            caminho = limitar_waypoints(caminho, max_pts=MAX_WAYPOINTS + 1)
             caminho_metros = pixel_para_real(caminho, px_por_m, origem=start, frente=FRENTE_ROBO_TELA)
             caminho_metros = [(x * FATOR_ODOMETRIA, y * FATOR_ODOMETRIA) for x, y in caminho_metros]
             waypoints = converter_caminho_para_waypoints(caminho_metros)
@@ -232,14 +227,16 @@ def main():
         print("Nenhum caminho encontrado pela quadtree.")
 
     # plot aparece primeiro (sem bloquear), fica aberto durante a missão
-    _plotar(frame, obstaculos, obstaculos_brutos, caminho_grade, caminho_qt, folhas_livres, start, goal)
+    _plotar(frame, obstaculos, obstaculos_brutos, caminho_grade, caminho_qt, folhas_livres, start, goal,
+            caminho_enviado=caminho)
 
     if waypoints:
         enviar_para_robo(waypoints, PORTA_SERIAL, BAUD_RATE, theta_inicial=THETA_INICIAL)
     plt.show()  # ao fim da missão, mantém o plot até você fechar
 
 
-def _plotar(frame, obstaculos, obstaculos_brutos, caminho_grade, caminho_qt, folhas_livres, start, goal):
+def _plotar(frame, obstaculos, obstaculos_brutos, caminho_grade, caminho_qt, folhas_livres, start, goal,
+            caminho_enviado=None):
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
     for ax, titulo, caminho in [(ax1, f"Grade regular ({RESOLUCAO}px)", caminho_grade),
@@ -257,6 +254,9 @@ def _plotar(frame, obstaculos, obstaculos_brutos, caminho_grade, caminho_qt, fol
     for f in folhas_livres:
         ax2.add_patch(plt.Rectangle((f[0], f[1]), f[2] - f[0], f[3] - f[1],
                                     fill=False, edgecolor="gray", linewidth=0.3))
+    if caminho_enviado:
+        ax2.plot(*zip(*caminho_enviado), "c--o", linewidth=1.5, markersize=4, label="enviado ao robô")
+        ax2.legend(loc="lower right")
     plt.tight_layout()
     plt.show(block=False)
     plt.pause(0.5)  # desenha a janela antes de enviar ao robô
