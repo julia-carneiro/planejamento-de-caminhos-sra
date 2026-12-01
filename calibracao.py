@@ -85,3 +85,14 @@ def pixel_para_real(pontos_pixels, px_por_m, origem, frente=(-1.0, 0.0)):
     lu, lv = fv, -fu
     return [(((u - u0) * fu + (v - v0) * fv) / px_por_m,
              ((u - u0) * lu + (v - v0) * lv) / px_por_m) for u, v in pontos_pixels]
+
+
+def real_para_pixel(pontos_metros, px_por_m, origem, frente=(-1.0, 0.0)):
+    """Inversa de pixel_para_real (usada para desenhar a trajetoria do EKF sobre a imagem)."""
+    u0, v0 = origem
+    fu, fv = frente
+    n = (fu ** 2 + fv ** 2) ** 0.5
+    fu, fv = fu / n, fv / n
+    lu, lv = fv, -fu
+    return [(u0 + px_por_m * (x * fu + y * lu), v0 + px_por_m * (x * fv + y * lv))
+            for x, y in pontos_metros]

@@ -1,3 +1,4 @@
+import os
 import sys
 import math
 import time
@@ -10,18 +11,19 @@ import matplotlib.pyplot as plt
 from identificar_formas import (abrir_camera, detectar_robo, detectar_obstaculos,
                                 expandir_obstaculos_minkowski, detectar_mesa,
                                 obstaculos_fora_da_mesa, escala_pela_mesa)
-from calibracao import calibrar_camera, pixel_para_real
+from calibracao import calibrar_camera, pixel_para_real, real_para_pixel
 from planejamento import (build_grid, plan_on_grid, subdivide, plan_on_quadtree,
                           limitar_waypoints,
                           converter_caminho_para_waypoints)
 import RF_High_Level_Position_Control_TEC220 as rf
+from ekf import EKF, VisaoEKF, RobotRunnerEKF, centroide
 
 RESOLUCAO = 15
 MAX_DEPTH = 7
 PORTA_SERIAL = rf.DEFAULT_PORT      # porta do adaptador RF (env RF_PORT, padrão COM14)
 BAUD_RATE = rf.DEFAULT_BAUD         # env RF_BAUD, padrão 57600
 TIMEOUT_MISSAO_S = 120.0
-TESTE_SEM_ROBO = False
+TESTE_SEM_ROBO = True
 MAX_WAYPOINTS = 10
 RAIO_ROBO_PX = 30
 RAIO_EXCLUSAO_ROBO_PX = 60 # contornos dentro desse raio do robô são ignorados como obstáculo
@@ -29,6 +31,14 @@ THETA_INICIAL = 0.0
 # Para onde a FRENTE do robô aponta na imagem ao iniciar, (u, v): (-1,0)=esquerda, (0,-1)=cima, (1,0)=direita
 FRENTE_ROBO_TELA = (-1.0, 0.0)
 FATOR_ODOMETRIA = 0.60 / 0.80
+
+# ---- Roteiro 3: EKF ----
+USAR_EKF = True             # False = comportamento antigo (so odometria)
+USAR_RUMO_CAMERA = False    # True se o robo tiver um marcador AZUL na frente (mede theta pela camera)
+USAR_CANTOS_MESA = True     # cantos da mesa tambem viram marcos (camera fixa)
+# Com EKF os waypoints ficam em metros reais (camera) e quem e corrigida e a odometria:
+ESCALA_ODOMETRIA = 1.0 / FATOR_ODOMETRIA
+PASTA_LOGS = "logs"
 
 destino_pixel = None
 inicio_pixel = None
@@ -45,8 +55,12 @@ def _formatar_odom(o):
             f"v={o.v:+.3f} m/s  w={math.degrees(o.w):+6.2f} °/s")
 
 
-def executar_com_plot_vivo(runner, timeout_s=TIMEOUT_MISSAO_S, print_s=0.5):
+def executar_com_plot_vivo(runner, timeout_s=TIMEOUT_MISSAO_S, print_s=0.5, ax=None, ctx_ekf=None):
     resultado = {"ok": False}
+    linha = None
+    if ax is not None and ctx_ekf is not None:
+        linha, = ax.plot([], [], "m-", linewidth=2, label="trajetória EKF")
+        ax.legend(loc="lower right")
     th = threading.Thread(target=lambda: resultado.update(ok=runner.run_loop(timeout_s=timeout_s)),
                           name="hlc", daemon=True)
     t0 = time.time()
@@ -54,7 +68,13 @@ def executar_com_plot_vivo(runner, timeout_s=TIMEOUT_MISSAO_S, print_s=0.5):
     try:
         while th.is_alive():
             plt.pause(print_s)
-            if runner.last_odom is not None:
+            if isinstance(runner, RobotRunnerEKF):
+                print(f"  [{time.time() - t0:5.1f}s] {runner.resumo()}")
+                if linha is not None and runner.hist:
+                    px = real_para_pixel(list(runner.hist), ctx_ekf["px_por_m"],
+                                         ctx_ekf["origem"], FRENTE_ROBO_TELA)
+                    linha.set_data(*zip(*px))
+            elif runner.last_odom is not None:
                 print(f"  [{time.time() - t0:5.1f}s] {_formatar_odom(runner.last_odom)}")
     except KeyboardInterrupt:
         print("\n[HLC] interrompido pelo usuário.")
@@ -65,7 +85,7 @@ def executar_com_plot_vivo(runner, timeout_s=TIMEOUT_MISSAO_S, print_s=0.5):
     return resultado["ok"], runner.last_odom
 
 
-def enviar_para_robo(waypoints, porta, baud, theta_inicial=0.0):
+def enviar_para_robo(waypoints, porta, baud, theta_inicial=0.0, ctx_ekf=None, ax=None):
     """
     Protocolo novo (firmware de baixo nível, controle de posição no PC):
       <Z,x,y,th>     redefine a pose (origem = posição atual do robô)
@@ -109,14 +129,30 @@ def enviar_para_robo(waypoints, porta, baud, theta_inicial=0.0):
             return
         rf.drain_odom(rx_q)          # descarta odometria anterior ao reset
 
-        runner = rf.RobotRunner(ser, rx_q)
+        visao = None
+        if ctx_ekf is not None:
+            visao = VisaoEKF(ctx_ekf["px_por_m"], ctx_ekf["origem"], FRENTE_ROBO_TELA,
+                             ctx_ekf["marcos_px"], ctx_ekf["cantos_px"],
+                             raio_exclusao_px=RAIO_EXCLUSAO_ROBO_PX, usar_rumo=USAR_RUMO_CAMERA)
+            visao.iniciar()
+            filtro = EKF(inicio[0], inicio[1], math.radians(theta_inicial))
+            log = os.path.join(PASTA_LOGS, time.strftime("ekf_%Y%m%d_%H%M%S.csv"))
+            runner = RobotRunnerEKF(ser, rx_q, filtro, visao,
+                                    escala_odom=ESCALA_ODOMETRIA, arquivo_log=log)
+        else:
+            runner = rf.RobotRunner(ser, rx_q)
         runner.enqueue(alvos)
         print(f"[HLC] {len(alvos)} waypoint(s), controle a 100 Hz...")
-        concluido, ultima = executar_com_plot_vivo(runner)
+        try:
+            concluido, ultima = executar_com_plot_vivo(runner, ax=ax, ctx_ekf=ctx_ekf)
+        finally:
+            if visao is not None:
+                visao.parar()
 
         print("Status da missao:", "missão concluída" if concluido else "timeout/interrompida")
         if ultima is not None:
-            print(f"Posicao final (odometria): x={ultima.x:+.3f} m  y={ultima.y:+.3f} m  "
+            fonte = "EKF" if ctx_ekf is not None else "odometria"
+            print(f"Posicao final ({fonte}): x={ultima.x:+.3f} m  y={ultima.y:+.3f} m  "
                   f"th={ultima.th_deg:+.1f} graus")
     except Exception as e:
         print(f"Falha na comunicacao serial: {e}")
@@ -215,14 +251,24 @@ def main():
     tree = subdivide(bounds, obstaculos, MAX_DEPTH)
     caminho_qt, folhas_livres = plan_on_quadtree(tree, obstaculos, start, goal)
 
-    waypoints, caminho = None, None
+    waypoints, caminho, ctx_ekf = None, None, None
     if caminho_qt:
         px_por_m = calibrar_camera(frame, escala_mesa=escala_mesa, recalibrar="--recalibrar" in sys.argv)
         if px_por_m is not None:
             print(f"Escala usada: {px_por_m / 100:.2f} px/cm")
             caminho = limitar_waypoints(caminho_qt, max_pts=MAX_WAYPOINTS + 1)
             caminho_metros = pixel_para_real(caminho, px_por_m, origem=start, frente=FRENTE_ROBO_TELA)
-            caminho_metros = [(x * FATOR_ODOMETRIA, y * FATOR_ODOMETRIA) for x, y in caminho_metros]
+            if USAR_EKF:
+                # mapa de marcos: centroides dos poligonos detectados (+ cantos da mesa)
+                cantos = []
+                if USAR_CANTOS_MESA and contorno_mesa is not None:
+                    cantos = [tuple(c) for c in cv2.boxPoints(cv2.minAreaRect(contorno_mesa))]
+                ctx_ekf = {"px_por_m": px_por_m, "origem": start,
+                           "marcos_px": [centroide(p) for p in obstaculos_brutos],
+                           "cantos_px": cantos}
+                print(f"[EKF] mapa: {len(ctx_ekf['marcos_px'])} poligonos + {len(cantos)} cantos de mesa")
+            else:
+                caminho_metros = [(x * FATOR_ODOMETRIA, y * FATOR_ODOMETRIA) for x, y in caminho_metros]
             waypoints = converter_caminho_para_waypoints(caminho_metros)
         else:
             print("Aviso: sem calibracao salva, sem tabuleiro e sem mesa; waypoints nao enviados.")
@@ -230,16 +276,18 @@ def main():
         print("Nenhum caminho encontrado pela quadtree.")
 
     # plot aparece primeiro (sem bloquear), fica aberto durante a missão
-    _plotar(frame, obstaculos, obstaculos_brutos, caminho_grade, caminho_qt, folhas_livres, start, goal,
-            caminho_enviado=caminho)
+    ax_qt = _plotar(frame, obstaculos, obstaculos_brutos, caminho_grade, caminho_qt, folhas_livres,
+                    start, goal, caminho_enviado=caminho,
+                    marcos=(ctx_ekf["marcos_px"] + ctx_ekf["cantos_px"]) if ctx_ekf else None)
 
     if waypoints:
-        enviar_para_robo(waypoints, PORTA_SERIAL, BAUD_RATE, theta_inicial=THETA_INICIAL)
+        enviar_para_robo(waypoints, PORTA_SERIAL, BAUD_RATE, theta_inicial=THETA_INICIAL,
+                         ctx_ekf=ctx_ekf, ax=ax_qt)
     plt.show()  # ao fim da missão, mantém o plot até você fechar
 
 
 def _plotar(frame, obstaculos, obstaculos_brutos, caminho_grade, caminho_qt, folhas_livres, start, goal,
-            caminho_enviado=None):
+            caminho_enviado=None, marcos=None):
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
     for ax, titulo, caminho in [(ax1, f"Grade regular ({RESOLUCAO}px)", caminho_grade),
@@ -260,9 +308,13 @@ def _plotar(frame, obstaculos, obstaculos_brutos, caminho_grade, caminho_qt, fol
     if caminho_enviado:
         ax2.plot(*zip(*caminho_enviado), "c--o", linewidth=1.5, markersize=4, label="enviado ao robô")
         ax2.legend(loc="lower right")
+    if marcos:
+        ax2.plot(*zip(*marcos), "k*", markersize=12, label="marcos EKF")
+        ax2.legend(loc="lower right")
     plt.tight_layout()
     plt.show(block=False)
     plt.pause(0.5)  # desenha a janela antes de enviar ao robô
+    return ax2
 
 
 if __name__ == "__main__":

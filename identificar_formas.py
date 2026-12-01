@@ -22,10 +22,19 @@ def abrir_camera(indice=CAM_INDEX, largura=640, altura=480):
     return cap
 
 def detectar_robo(frame):
+    """Marcador vermelho do robo."""
+    return _detectar_marcador(frame, [((0, 140, 100), (10, 255, 255)),
+                                      ((170, 140, 100), (180, 255, 255))])
+
+def detectar_frente_robo(frame):
+    """Marcador AZUL na frente do robo (opcional, usado pelo EKF para medir a orientacao)."""
+    return _detectar_marcador(frame, [((100, 150, 80), (130, 255, 255))])
+
+def _detectar_marcador(frame, faixas_hsv):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    mask1 = cv2.inRange(hsv, np.array([0, 140, 100]), np.array([10, 255, 255]))
-    mask2 = cv2.inRange(hsv, np.array([170, 140, 100]), np.array([180, 255, 255]))
-    mask = cv2.bitwise_or(mask1, mask2)
+    mask = np.zeros(hsv.shape[:2], np.uint8)
+    for lo, hi in faixas_hsv:
+        mask = cv2.bitwise_or(mask, cv2.inRange(hsv, np.array(lo), np.array(hi)))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     candidatos = []
