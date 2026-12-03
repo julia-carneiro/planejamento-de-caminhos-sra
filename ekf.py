@@ -19,7 +19,8 @@ Pecas:
                      Grava CSV para os experimentos.
 
 Referencial do mundo: o mesmo dos waypoints (calibracao.pixel_para_real):
-origem = posicao inicial do robo, X = frente inicial do robo, Y = esquerda, theta anti-horario.
+origem = posicao inicial do robo, X = direita da tela (o robo sempre comeca olhando para +x),
+Y = cima da tela, theta anti-horario, theta inicial = 0.
 """
 import csv
 import math
@@ -31,9 +32,9 @@ from collections import deque
 import numpy as np
 import cv2
 
-from identificar_formas import (abrir_camera, detectar_robo, detectar_frente_robo,
+from identificar_formas import (abrir_camera, detectar_candidatos_robo, detectar_frente_robo,
                                 detectar_obstaculos)
-from calibracao import pixel_para_real
+from calibracao import pixel_para_real, real_para_pixel
 
 # ---------------------------------------------------------------------------
 # Parametros (ajuste experimental)
@@ -60,11 +61,23 @@ SIGMA_TH_0 = math.radians(10.0)
 # Equivale a limitar a distancia de Mahalanobis da inovacao (qui-quadrado 99%).
 CHI2_99 = {2: 9.21, 3: 11.34}
 
-ASSINATURA_CANTO = 0           # cantos da mesa no mapa
+# Cantos da mesa: assinaturas bem distintas (-10, -20, -30, -40) para que a associacao
+# por maxima verossimilhanca nunca troque um canto por outro (sao simetricos).
+ASSINATURA_CANTO = -10
+
+# Escolha do marcador do robo na imagem: entre todas as manchas vermelhas, usa a mais
+# proxima da posicao PREVISTA pelo EKF, se estiver a menos de GATE_ROBO_PX (ou 3 sigma).
+# Manchas longe (maos, roupas, outros objetos vermelhos) sao ignoradas.
+GATE_ROBO_PX = 60
 
 # Robo sequestrado (EXTRA, fora do algoritmo do livro: o EKF sozinho nao se recupera
-# de sequestro, ver secao 7.6). Se a camera ve o robo longe da estimativa por N
-# quadros seguidos, a crenca e reinicializada na posicao vista pela camera.
+# de sequestro, ver secao 7.6). DESLIGADO por padrao: ligue so no Experimento 5.1.
+# Ligado, uma mancha vermelha longe da previsao que fique parada por N_CONFIRMA quadros
+# e aceita como o robo, e se a diferenca persistir a crenca e reinicializada nela.
+# Cuidado: uma mao ou objeto vermelho parado na mesa tambem dispara isso.
+DETECTAR_SEQUESTRO = False
+TOL_CONFIRMA_PX = 15
+N_CONFIRMA = 8
 DIST_SEQUESTRO_M = 0.15
 QUADROS_SEQUESTRO = 10
 
@@ -212,27 +225,34 @@ class VisaoEKF:
     A identidade do marco NAO e decidida aqui: e o EKF que associa (Tabela 7.3).
     """
 
-    def __init__(self, px_por_m, origem_px, frente, marcos_px, cantos_px=(),
-                 raio_exclusao_px=60, usar_rumo=False):
+    def __init__(self, px_por_m, origem_px, marcos_px, cantos_px=(),
+                 raio_exclusao_px=60, usar_rumo=False, contorno_mesa=None):
         """marcos_px = [(u, v, s)] poligonos do mapa; cantos_px = [(u, v)]."""
         self.px_por_m = px_por_m
         self.origem = origem_px
-        self.frente = frente
         self.cantos_px = [tuple(map(float, c)) for c in cantos_px]
         # mapa m no referencial do mundo: (m_x, m_y, m_s)
         self.mapa = ([(*self.px_para_m(m[:2]), float(m[2])) for m in marcos_px] +
-                     [(*self.px_para_m(c), float(ASSINATURA_CANTO)) for c in self.cantos_px])
+                     [(*self.px_para_m(c), float(ASSINATURA_CANTO * (j + 1)))
+                      for j, c in enumerate(self.cantos_px)])
         self.n_poligonos = len(marcos_px)
         self.raio_exclusao = raio_exclusao_px
         self.usar_rumo = usar_rumo
+        self.contorno_mesa = contorno_mesa
+        self.previsto_px = tuple(origem_px)  # posicao prevista pelo EKF (atualizada pelo LocalizadorEKF)
+        self.gate_px = GATE_ROBO_PX
+        self._candidatos = []                # (sequestro) posicoes longe aguardando confirmacao
         self._lock = threading.Lock()
         self._ultima = None
         self._rodando = False
         self._cap = None
         self._thread = None
 
+    def m_para_px(self, p):
+        return real_para_pixel([p], self.px_por_m, origem=self.origem)[0]
+
     def px_para_m(self, p):
-        return pixel_para_real([p], self.px_por_m, origem=self.origem, frente=self.frente)[0]
+        return pixel_para_real([p], self.px_por_m, origem=self.origem)[0]
 
     def iniciar(self):
         self._cap = abrir_camera()
@@ -270,8 +290,31 @@ class VisaoEKF:
             med, self._ultima = self._ultima, None
         return med
 
+    def _escolher_robo(self, cands):
+        """Escolhe, entre as manchas vermelhas, a que e o robo (ou None)."""
+        if self.contorno_mesa is not None:
+            cands = [c for c in cands if cv2.pointPolygonTest(
+                self.contorno_mesa, (float(c[0]), float(c[1])), False) >= 0]
+        if not cands:
+            return None
+        ref = self.previsto_px
+        c = min(cands, key=lambda q: math.dist(q, ref))
+        if math.dist(c, ref) <= self.gate_px:
+            self._candidatos = []
+            return c
+        if not DETECTAR_SEQUESTRO:
+            return None
+        # sequestro: aceita uma mancha longe so se ela se repetir por N_CONFIRMA quadros
+        if self._candidatos and math.dist(c, self._candidatos[-1]) > TOL_CONFIRMA_PX:
+            self._candidatos = []
+        self._candidatos.append(c)
+        if len(self._candidatos) >= N_CONFIRMA:
+            self._candidatos = []
+            return c
+        return None
+
     def medir(self, frame):
-        robo_px = detectar_robo(frame)
+        robo_px = self._escolher_robo(detectar_candidatos_robo(frame))
         if robo_px is None:
             return None
         rx, ry = self.px_para_m(robo_px)
@@ -286,7 +329,7 @@ class VisaoEKF:
 
         vistos = [(centroide(p), len(p)) for p in
                   detectar_obstaculos(frame, inicio=robo_px, raio_exclusao_robo=self.raio_exclusao)]
-        vistos += [(c, ASSINATURA_CANTO) for c in self.cantos_px]
+        vistos += [(c, ASSINATURA_CANTO * (j + 1)) for j, c in enumerate(self.cantos_px)]
 
         z_t = []
         for c_px, s in vistos:
@@ -350,7 +393,9 @@ class LocalizadorEKF:
     def _correcao(self, med):
         self.n_aceitas = self.ekf.correcao(med["z"], self.visao.mapa)
 
-        # EXTRA (fora do livro): recuperacao de robo sequestrado
+        # EXTRA (fora do livro): recuperacao de robo sequestrado (so se ligada)
+        if not DETECTAR_SEQUESTRO:
+            return
         erro = math.hypot(med["robo"][0] - self.ekf.mu[0], med["robo"][1] - self.ekf.mu[1])
         self.cont_sequestro = self.cont_sequestro + 1 if erro > DIST_SEQUESTRO_M else 0
         if self.cont_sequestro >= QUADROS_SEQUESTRO:
@@ -364,6 +409,12 @@ class LocalizadorEKF:
         if med is not None:
             self._correcao(med)                        # 2) correcao
         x, y, th = self.ekf.mu
+        if self.visao is not None:
+            # a visao procura o robo perto de onde o EKF preve que ele esta;
+            # a janela cresce com a incerteza (3 sigma), com minimo de GATE_ROBO_PX
+            sxy = math.sqrt(max(self.ekf.Sigma[0, 0], self.ekf.Sigma[1, 1]))
+            self.visao.gate_px = max(GATE_ROBO_PX, 3 * sxy * self.visao.px_por_m)
+            self.visao.previsto_px = self.visao.m_para_px((x, y))
         self.hist.append((x, y))
         self._registrar(med)
         return {"x": x, "y": y, "th": math.degrees(th)}  # 3) para o controlador

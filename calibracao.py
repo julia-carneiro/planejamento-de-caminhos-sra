@@ -71,28 +71,18 @@ def calibrar_camera(frame, escala_mesa=None, recalibrar=False):
     return None
 
 
-def pixel_para_real(pontos_pixels, px_por_m, origem, frente=(-1.0, 0.0)):
+def pixel_para_real(pontos_pixels, px_por_m, origem):
     """
-    Converte pixels -> metros no referencial do robô (X = frente, Y = esquerda).
-    `frente` = vetor unitário (u, v) na imagem para onde o robô aponta no início
-    (v cresce para baixo). Ex.: (-1, 0) esquerda da tela, (0, -1) cima, (1, 0) direita.
-    Esquerda do robô na imagem = (fv, -fu).
+    Converte pixels -> metros no referencial do mundo.
+    O robo sempre comeca olhando para +x da imagem (direita da tela):
+      origem = posicao inicial do robo, X = direita da tela, Y = cima da tela
+      (v da imagem cresce para baixo, por isso o sinal negativo em Y).
     """
     u0, v0 = origem
-    fu, fv = frente
-    n = (fu ** 2 + fv ** 2) ** 0.5
-    fu, fv = fu / n, fv / n
-    lu, lv = fv, -fu
-    return [(((u - u0) * fu + (v - v0) * fv) / px_por_m,
-             ((u - u0) * lu + (v - v0) * lv) / px_por_m) for u, v in pontos_pixels]
+    return [((u - u0) / px_por_m, -(v - v0) / px_por_m) for u, v in pontos_pixels]
 
 
-def real_para_pixel(pontos_metros, px_por_m, origem, frente=(-1.0, 0.0)):
+def real_para_pixel(pontos_metros, px_por_m, origem):
     """Inversa de pixel_para_real (usada para desenhar a trajetoria do EKF sobre a imagem)."""
     u0, v0 = origem
-    fu, fv = frente
-    n = (fu ** 2 + fv ** 2) ** 0.5
-    fu, fv = fu / n, fv / n
-    lu, lv = fv, -fu
-    return [(u0 + px_por_m * (x * fu + y * lu), v0 + px_por_m * (x * fv + y * lv))
-            for x, y in pontos_metros]
+    return [(u0 + x * px_por_m, v0 - y * px_por_m) for x, y in pontos_metros]

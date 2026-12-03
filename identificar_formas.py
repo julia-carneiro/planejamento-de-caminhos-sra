@@ -21,16 +21,21 @@ def abrir_camera(indice=CAM_INDEX, largura=640, altura=480):
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
 
+FAIXAS_VERMELHO = [((0, 140, 100), (10, 255, 255)), ((170, 140, 100), (180, 255, 255))]
+
 def detectar_robo(frame):
-    """Marcador vermelho do robo."""
-    return _detectar_marcador(frame, [((0, 140, 100), (10, 255, 255)),
-                                      ((170, 140, 100), (180, 255, 255))])
+    """Marcador vermelho do robo (a maior mancha candidata)."""
+    return _detectar_marcador(frame, FAIXAS_VERMELHO)
+
+def detectar_candidatos_robo(frame):
+    """Todas as manchas vermelhas candidatas a marcador do robo (maior primeiro)."""
+    return _detectar_marcador(frame, FAIXAS_VERMELHO, todos=True)
 
 def detectar_frente_robo(frame):
     """Marcador AZUL na frente do robo (opcional, usado pelo EKF para medir a orientacao)."""
     return _detectar_marcador(frame, [((100, 150, 80), (130, 255, 255))])
 
-def _detectar_marcador(frame, faixas_hsv):
+def _detectar_marcador(frame, faixas_hsv, todos=False):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     mask = np.zeros(hsv.shape[:2], np.uint8)
     for lo, hi in faixas_hsv:
@@ -44,11 +49,14 @@ def _detectar_marcador(frame, faixas_hsv):
             peri = cv2.arcLength(cnt, True)
             if peri > 0 and (4 * math.pi * area) / (peri ** 2) > 0.4:
                 candidatos.append(cnt)
-    if candidatos:
-        M = cv2.moments(max(candidatos, key=cv2.contourArea))
+    centros = []
+    for cnt in sorted(candidatos, key=cv2.contourArea, reverse=True):
+        M = cv2.moments(cnt)
         if M["m00"] > 0:
-            return (int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"]))
-    return None
+            centros.append((int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])))
+    if todos:
+        return centros
+    return centros[0] if centros else None
 
 def detectar_obstaculos(frame, inicio=None, destino=None, raio_exclusao_robo=0):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)

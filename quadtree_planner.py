@@ -20,16 +20,13 @@ from ekf import EKF, VisaoEKF, LocalizadorEKF, centroide
 
 RESOLUCAO = 15
 MAX_DEPTH = 7
-PORTA_SERIAL = os.environ.get("RF_PORT", "COM14")       # porta do adaptador RF
+PORTA_SERIAL = os.environ.get("RF_PORT", "COM5")       # porta do adaptador RF
 BAUD_RATE = int(os.environ.get("RF_BAUD", "115200"))    # 115200 = padrão do RF_posicao_rv
 TIMEOUT_POR_PONTO_S = 20.0          # timeout de cada waypoint (rf.executar_trajetoria)
 TESTE_SEM_ROBO = False
 MAX_WAYPOINTS = 10
 RAIO_ROBO_PX = 30
 RAIO_EXCLUSAO_ROBO_PX = 60 # contornos dentro desse raio do robô são ignorados como obstáculo
-THETA_INICIAL = 0.0
-# Para onde a FRENTE do robô aponta na imagem ao iniciar, (u, v): (-1,0)=esquerda, (0,-1)=cima, (1,0)=direita
-FRENTE_ROBO_TELA = (-1.0, 0.0)
 FATOR_ODOMETRIA = 0.60 / 0.80
 
 # ---- Roteiro 3: EKF ----
@@ -125,7 +122,7 @@ def executar_com_plot_vivo(alvos, robo, ax=None, ctx_ekf=None, print_s=1.0):
                 print(f"  [{time.time() - t0:5.1f}s] {loc.resumo()}")
                 if linha is not None and loc.hist:
                     px = real_para_pixel(list(loc.hist), ctx_ekf["px_por_m"],
-                                         ctx_ekf["origem"], FRENTE_ROBO_TELA)
+                                         ctx_ekf["origem"])
                     linha.set_data(*zip(*px))
     except KeyboardInterrupt:
         print("\n[NAV] interrompido pelo usuário.")
@@ -135,7 +132,7 @@ def executar_com_plot_vivo(alvos, robo, ax=None, ctx_ekf=None, print_s=1.0):
     return resultado["ok"]
 
 
-def enviar_para_robo(waypoints, porta, baud, theta_inicial=0.0, ctx_ekf=None, ax=None):
+def enviar_para_robo(waypoints, porta, baud, ctx_ekf=None, ax=None):
     """
     Controle pelo RF_posicao_rv.py (controlador de posicao do professor, 20 Hz):
       <Z,x,y,th>  redefine a pose do robo (origem = posicao atual)
@@ -158,17 +155,17 @@ def enviar_para_robo(waypoints, porta, baud, theta_inicial=0.0, ctx_ekf=None, ax
 
     if TESTE_SEM_ROBO:
         print("\n[MODO TESTE] Pose inicial e waypoints do controlador de posição:")
-        print(f"  <Z,{inicio[0]:.4f},{inicio[1]:.4f},{theta_inicial:.2f}>")
+        print(f"  <Z,{inicio[0]:.4f},{inicio[1]:.4f},0.00>")
         for i, (x, y) in enumerate(alvos):
             print(f"  WP {i}: x={x:.3f} y={y:.3f}")
         return
 
     visao = loc = None
     if ctx_ekf is not None:
-        visao = VisaoEKF(ctx_ekf["px_por_m"], ctx_ekf["origem"], FRENTE_ROBO_TELA,
-                         ctx_ekf["marcos_px"], ctx_ekf["cantos_px"],
-                         raio_exclusao_px=RAIO_EXCLUSAO_ROBO_PX, usar_rumo=USAR_RUMO_CAMERA)
-        filtro = EKF(inicio[0], inicio[1], math.radians(theta_inicial))
+        visao = VisaoEKF(ctx_ekf["px_por_m"], ctx_ekf["origem"], ctx_ekf["marcos_px"], ctx_ekf["cantos_px"],
+                         raio_exclusao_px=RAIO_EXCLUSAO_ROBO_PX, usar_rumo=USAR_RUMO_CAMERA,
+                         contorno_mesa=ctx_ekf["contorno_mesa"])
+        filtro = EKF(inicio[0], inicio[1], 0.0)    # robo sempre comeca olhando para +x
         log = os.path.join(PASTA_LOGS, time.strftime("ekf_%Y%m%d_%H%M%S.csv"))
         loc = LocalizadorEKF(filtro, visao, escala_odom=ESCALA_ODOMETRIA, arquivo_log=log)
 
@@ -186,7 +183,7 @@ def enviar_para_robo(waypoints, porta, baud, theta_inicial=0.0, ctx_ekf=None, ax
     robo.start()
     print(f"Ligado em {porta} a {baud} baud.")
     try:
-        robo.set_pose(inicio[0], inicio[1], theta_inicial)
+        robo.set_pose(inicio[0], inicio[1], 0.0)
         time.sleep(0.3)                      # espera o <Z> ser aplicado (como rf.zerar)
         if loc is not None:
             visao.iniciar()
@@ -301,7 +298,7 @@ def main():
         if px_por_m is not None:
             print(f"Escala usada: {px_por_m / 100:.2f} px/cm")
             caminho = limitar_waypoints(caminho_qt, max_pts=MAX_WAYPOINTS + 1)
-            caminho_metros = pixel_para_real(caminho, px_por_m, origem=start, frente=FRENTE_ROBO_TELA)
+            caminho_metros = pixel_para_real(caminho, px_por_m, origem=start)
             if USAR_EKF:
                 # mapa de marcos: centroides dos poligonos detectados (+ cantos da mesa)
                 cantos = []
@@ -310,7 +307,7 @@ def main():
                 ctx_ekf = {"px_por_m": px_por_m, "origem": start,
                            # (u, v, assinatura = numero de vertices do poligono)
                            "marcos_px": [(*centroide(p), len(p)) for p in obstaculos_brutos],
-                           "cantos_px": cantos}
+                           "cantos_px": cantos, "contorno_mesa": contorno_mesa}
                 print(f"[EKF] mapa: {len(ctx_ekf['marcos_px'])} poligonos + {len(cantos)} cantos de mesa")
             else:
                 caminho_metros = [(x * FATOR_ODOMETRIA, y * FATOR_ODOMETRIA) for x, y in caminho_metros]
@@ -326,7 +323,7 @@ def main():
                     marcos=[m[:2] for m in ctx_ekf["marcos_px"] + ctx_ekf["cantos_px"]] if ctx_ekf else None)
 
     if waypoints:
-        enviar_para_robo(waypoints, PORTA_SERIAL, BAUD_RATE, theta_inicial=THETA_INICIAL,
+        enviar_para_robo(waypoints, PORTA_SERIAL, BAUD_RATE,
                          ctx_ekf=ctx_ekf, ax=ax_qt)
     plt.show()  # ao fim da missão, mantém o plot até você fechar
 
