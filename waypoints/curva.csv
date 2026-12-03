@@ -1,0 +1,9 @@
+# Exp. 3 - curva desviando de um obstaculo colocado em x=0,55 m sobre a linha de partida
+# (y=0, poligono de ate ~8 cm). Formato: x,y (sem th: cada ponto aponta para o proximo e o
+# ultimo termina em 0 graus). Ocupa 1,0 m x 0,22 m para a esquerda do robo
+# (= para BAIXO na imagem): comece na metade de cima da mesa.
+0.20,0.05
+0.40,0.18
+0.60,0.22
+0.80,0.15
+1.00,0.00

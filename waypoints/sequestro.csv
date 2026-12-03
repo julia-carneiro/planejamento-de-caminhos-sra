@@ -1,0 +1,6 @@
+# Exp. 1 - robo sequestrado: reta de 1,5 m (mais tempo para a perturbacao). Com o robo
+# andando, levante-o e coloque-o ~20 cm ao lado; o terminal deve mostrar
+# "robo sequestrado ... reinicializando". Partida: ~30 cm da borda direita da mesa.
+0.50,0.00,0
+1.00,0.00,0
+1.50,0.00,0

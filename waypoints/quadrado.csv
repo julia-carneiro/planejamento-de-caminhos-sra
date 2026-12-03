@@ -1,0 +1,7 @@
+# Exp. 1 - quadrado 0,5 x 0,4 m voltando a origem: a pose final real e conhecida (0,0,0),
+# entao mede-se o erro final com trena. Formato: x,y,th_graus. Ocupa 0,5 m x 0,4 m para a
+# esquerda do robo (= para BAIXO na imagem): comece na metade de cima da mesa.
+0.50,0.00,90
+0.50,0.40,180
+0.00,0.40,-90
+0.00,0.00,0

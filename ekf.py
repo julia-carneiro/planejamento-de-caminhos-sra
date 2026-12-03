@@ -106,11 +106,13 @@ class EKF:
         self.P = G @ self.P @ G.T + V @ M @ V.T
 
     # ---- Correcao (um marco) ---------------------------------------------
-    def corrigir_marco(self, marco, r, phi=None):
+    def corrigir_marco(self, marco, r, phi=None, inflar=1.0):
         """
         marco = (mx, my) posicao conhecida do marco no mundo.
         r = distancia medida robo->marco; phi = rumo medido (rad, no referencial do robo)
         ou None quando a camera nao fornece a orientacao do robo.
+        inflar multiplica Q: as N medidas de um quadro vem da mesma deteccao do robo
+        (correlacionadas), entao cada uma entra com N vezes a variancia.
         Retorna True se a observacao foi aceita.
         """
         x, y, th = self.mu
@@ -133,6 +135,7 @@ class EKF:
                           [ dy / q,  -dx / q,  -1.0]])
             Q = np.diag([SIGMA_R ** 2, SIGMA_PHI ** 2])
             limite = CHI2_2
+        Q = Q * inflar
 
         nu = z - z_hat                      # inovacao
         if phi is not None:
@@ -279,17 +282,22 @@ class RobotRunnerEKF(rf.RobotRunner):
     por tolerancia, controlador de pose, <V,v,w>, watchdog) e o codigo do Roteiro 1.
     """
 
-    def __init__(self, ser, rx_q, ekf, visao=None, cfg=None, escala_odom=1.0, arquivo_log=None):
+    def __init__(self, ser, rx_q, ekf, visao=None, cfg=None, escala_odom=1.0, arquivo_log=None,
+                 controle="ekf"):
         super().__init__(ser, rx_q, cfg or config_ekf())
         self.ekf = ekf
         self.visao = visao
         self.escala_odom = escala_odom
+        self.controle = controle          # "ekf" ou "odometria" (baseline: EKF so registrado)
         self.odom_ant = None
         self.pose_odo = ekf.mu.copy()     # odometria pura no mesmo referencial (comparacao)
         self.ultima_cam = None
         self.n_usados = 0
         self.cont_sequestro = 0
         self.hist = []                    # (x_ekf, y_ekf) para o plot ao vivo
+        self.hist_odo = []
+        self.hist_cam = []
+        self.sequestros = 0
         self.t0 = time.time()
         self._log_f = None
         if arquivo_log:
@@ -298,7 +306,8 @@ class RobotRunnerEKF(rf.RobotRunner):
             self._log = csv.writer(self._log_f)
             self._log.writerow(["t", "x_ekf", "y_ekf", "th_ekf_deg", "sx", "sy", "sth_deg",
                                 "x_odo", "y_odo", "th_odo_deg", "x_cam", "y_cam",
-                                "marcos_usados", "wp_x", "wp_y", "wp_th"])
+                                "marcos_usados", "wp_x", "wp_y", "wp_th", "v", "w",
+                                "controle", "sequestro", "pxy"])
             print(f"[EKF] log em {arquivo_log}")
 
     # ---- passo do EKF ----------------------------------------------------
@@ -322,11 +331,13 @@ class RobotRunnerEKF(rf.RobotRunner):
 
     def _corrigir(self, med):
         usados = 0
+        n = max(len(med["medidas"]), 1)
         for i, r, phi in med["medidas"]:
-            if self.ekf.corrigir_marco(self.visao.marcos_m[i], r, phi):
+            if self.ekf.corrigir_marco(self.visao.marcos_m[i], r, phi, inflar=n):
                 usados += 1
         self.n_usados = usados
         self.ultima_cam = med["robo"]
+        self.hist_cam.append(med["robo"])
 
         # robo sequestrado: camera ve o robo longe da estimativa por varios quadros
         erro = math.hypot(med["robo"][0] - self.ekf.mu[0], med["robo"][1] - self.ekf.mu[1])
@@ -335,23 +346,27 @@ class RobotRunnerEKF(rf.RobotRunner):
             print(f"[EKF] robo sequestrado (erro {erro:.2f} m): reinicializando pela camera.")
             self.ekf.reinicializar(med["robo"][0], med["robo"][1], med["theta"])
             self.cont_sequestro = 0
+            self.sequestros += 1
+            return True
+        return False
 
     def read_odom_nowait(self):
         odom = super().read_odom_nowait()
         if odom is not None:
             self._predizer(odom)                       # 1) predicao
         med = self.visao.pegar() if self.visao else None
-        if med is not None:
-            self._corrigir(med)                        # 2) correcao por marco
+        sequestro = self._corrigir(med) if med is not None else False   # 2) correcao por marco
         if odom is None:
             return None
         x, y, th = self.ekf.mu
-        pose = rf.Odom(x, y, math.degrees(th), odom.v, odom.w, odom.t_ms)
         self.hist.append((x, y))
-        self._registrar(med)
-        return pose                                    # 3) controlador usa a pose do EKF
+        self.hist_odo.append((self.pose_odo[0], self.pose_odo[1]))
+        self._registrar(med, odom, sequestro)
+        if self.controle == "odometria":
+            x, y, th = self.pose_odo
+        return rf.Odom(x, y, math.degrees(th), odom.v, odom.w, odom.t_ms)   # 3) pose do controlador
 
-    def _registrar(self, med):
+    def _registrar(self, med, odom, sequestro):
         if self._log_f is None:
             return
         x, y, th = self.ekf.mu
@@ -363,7 +378,9 @@ class RobotRunnerEKF(rf.RobotRunner):
                             f"{math.degrees(th):.2f}", f"{sx:.4f}", f"{sy:.4f}",
                             f"{math.degrees(sth):.2f}", f"{xo:.4f}", f"{yo:.4f}",
                             f"{math.degrees(tho):.2f}", *cam,
-                            self.n_usados if med is not None else "", *wp])
+                            self.n_usados if med is not None else "", *wp,
+                            f"{odom.v:.4f}", f"{odom.w:.4f}", self.controle, int(sequestro),
+                            f"{self.ekf.P[0, 1]:.3e}"])
 
     def run_loop(self, timeout_s=120.0, verbose=True):
         try:
@@ -377,5 +394,5 @@ class RobotRunnerEKF(rf.RobotRunner):
         x, y, th = self.ekf.mu
         sx, sy, sth = np.sqrt(np.maximum(np.diag(self.ekf.P), 0.0))
         return (f"EKF x={x:+.3f} y={y:+.3f} th={math.degrees(th):+6.1f}°  "
-                f"σ=({sx * 100:.1f}cm, {sy * 100:.1f}cm, {math.degrees(sth):.1f}°)  "
+                f"sd=({sx * 100:.1f}cm, {sy * 100:.1f}cm, {math.degrees(sth):.1f}°)  "
                 f"marcos={self.n_usados}")
