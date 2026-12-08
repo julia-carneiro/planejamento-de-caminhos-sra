@@ -6,23 +6,31 @@ secoes 7.4 e 7.5:
   Tabela 7.3  EKF_localization                        (correspondencia por maxima verossimilhanca)
 
 Este arquivo implementa a Tabela 7.3 (que contem a 7.2) com a notacao do livro:
-  mu, Sigma          crenca gaussiana da pose (x, y, theta)
-  u_t = (v, w)       modelo de movimento por VELOCIDADE (secao 5.3), v e w vindos dos encoders
+  mu, Sigma           crenca gaussiana da pose (x, y, theta) do CENTRO DO EIXO das rodas
+  u_t = (v, w)        modelo de movimento por VELOCIDADE (secao 5.3), v e w vindos dos encoders
   z_t^i = (r, phi, s) cada marco visto: distancia, rumo e assinatura
   m = [(m_x, m_y, m_s)]  mapa de marcos (pontos) com posicao e assinatura conhecidas
+
+Ajustes em relacao ao livro (todos documentados no codigo):
+  * ruido de movimento normalizado pelo periodo (independe da taxa da odometria);
+  * Q inflado por N/2 (N = features do quadro): todas vem da MESMA deteccao do robo
+    na imagem, entao nao sao independentes (a eq. 7.16 supoe independencia);
+  * marcador da camera deslocado do centro do eixo (OFFSET_MARCADOR_M), o que tambem
+    torna theta observavel pelas distancias quando o offset nao e zero.
 
 Pecas:
   EKF             -> predicao() = linhas 2-7;  correcao() = linhas 8-23.
   VisaoEKF        -> thread da camera: gera as features z_t^i a cada quadro.
-  LocalizadorEKF  -> ponte com o controlador do professor (RF_posicao_rv.py): recebe a
-                     odometria do robo e fornece a pose corrigida ao controlador_posicao.
-                     Grava CSV para os experimentos.
+  LocalizadorEKF  -> ponte com o controlador (RF_posicao_rv.py): recebe a odometria do
+                     robo, roda o EKF e fornece a pose corrigida. Grava CSV + JSON no
+                     formato lido pelo analisar_log.py.
 
 Referencial do mundo: o mesmo dos waypoints (calibracao.pixel_para_real):
-origem = posicao inicial do robo, X = direita da tela (o robo sempre comeca olhando para +x),
-Y = cima da tela, theta anti-horario, theta inicial = 0.
+origem = posicao inicial do marcador, X = direita da tela (o robo sempre comeca olhando
+para +x), Y = cima da tela, theta anti-horario, theta inicial = 0.
 """
 import csv
+import json
 import math
 import os
 import threading
@@ -40,18 +48,31 @@ from calibracao import pixel_para_real, real_para_pixel
 # Parametros (ajuste experimental)
 # ---------------------------------------------------------------------------
 # Linha 5: M_t = diag(a1 v^2 + a2 w^2,  a3 v^2 + a4 w^2)   (variancias de v e w)
-# Obs.: como no livro, o ruido entra a cada passo de predicao; estes valores foram
-# escolhidos para predicao a ~100 Hz (Dt ~ 0,01 s). Dao, aproximadamente:
+# O livro soma M a cada passo, o que faz a incerteza depender da taxa de predicao.
+# Aqui M e multiplicado por DT_REF/dt: os alfas valem "por passo de DT_REF" e o
+# resultado e o mesmo com odometria a 20, 50 ou 100 Hz. Com DT_REF = 0,01 s:
 #   ~5 cm de desvio por metro andado, ~5 graus por metro andado, ~10% do angulo girado.
+DT_REF = 0.01
 ALFA1 = 1.2     # ruido em v devido a v
 ALFA2 = 0.1     # ruido em v devido a w
 ALFA3 = 4.0     # ruido em w devido a v  (derrapagem ao andar)
 ALFA4 = 2.5     # ruido em w devido a w  (derrapagem ao girar)
 
-# Linha 8: Q_t = diag(sigma_r^2, sigma_phi^2, sigma_s^2)
+# Linha 8: Q_t = diag(sigma_r^2, sigma_phi^2, sigma_s^2), para UM quadro da camera.
 SIGMA_R = 0.02                 # m
 SIGMA_PHI = math.radians(5.0)  # rad
 SIGMA_S = 1.0                  # assinatura = numero de vertices do poligono
+# Todas as features de um quadro sao calculadas a partir da mesma posicao do robo na
+# imagem; o erro dessa deteccao e comum a todas (a eq. 7.16 supoe erros independentes).
+# Para nao contar a mesma informacao varias vezes, a variancia de r e phi de cada feature
+# e multiplicada por N/2 (N = features do quadro; cada distancia so mede 1 das 2
+# coordenadas, entao N distancias juntas equivalem a ~1 medicao (x, y) da posicao).
+INFLAR_Q_POR_N = True
+
+# Distancia (m) do centro do eixo das rodas ate o marcador vermelho, para a FRENTE.
+# 0 = marcador sobre o eixo. Meca no robo: se estiver errado, girar no lugar parece
+# translacao para a camera.
+OFFSET_MARCADOR_M = 0.0
 
 # Pose inicial
 SIGMA_XY_0 = 0.02
@@ -97,6 +118,17 @@ def centroide(poly):
     return M["m10"] / M["m00"], M["m01"] / M["m00"]
 
 
+def marcador_de(mu):
+    """Posicao do marcador da camera dada a pose do centro do eixo."""
+    return (mu[0] + OFFSET_MARCADOR_M * math.cos(mu[2]),
+            mu[1] + OFFSET_MARCADOR_M * math.sin(mu[2]))
+
+
+def centro_de(xm, ym, th):
+    """Inversa de marcador_de: centro do eixo a partir do marcador e de theta."""
+    return xm - OFFSET_MARCADOR_M * math.cos(th), ym - OFFSET_MARCADOR_M * math.sin(th)
+
+
 def g_movimento(mu, v, w, dt):
     """Linha 6: modelo de movimento por velocidade (eq. 7.6), sem ruido."""
     x, y, th = mu
@@ -121,62 +153,73 @@ class EKF:
     def predicao(self, v, w, dt):
         th = self.mu[2]                                            # linha 2
         th2 = th + w * dt
+        s1, c1, s2, c2 = math.sin(th), math.cos(th), math.sin(th2), math.cos(th2)
         if abs(w) > 1e-6:
             r = v / w
-            G = np.array([[1, 0, -r * math.cos(th) + r * math.cos(th2)],    # linha 3
-                          [0, 1, -r * math.sin(th) + r * math.sin(th2)],
+            G = np.array([[1, 0, -r * c1 + r * c2],                          # linha 3
+                          [0, 1, -r * s1 + r * s2],
                           [0, 0, 1]])
-            V = np.array([[(-math.sin(th) + math.sin(th2)) / w,               # linha 4
-                           v * (math.sin(th) - math.sin(th2)) / w ** 2 + v * math.cos(th2) * dt / w],
-                          [(math.cos(th) - math.cos(th2)) / w,
-                           -v * (math.cos(th) - math.cos(th2)) / w ** 2 + v * math.sin(th2) * dt / w],
+            V = np.array([[(-s1 + s2) / w, v * (s1 - s2) / w ** 2 + v * c2 * dt / w],  # linha 4
+                          [(c1 - c2) / w, -v * (c1 - c2) / w ** 2 + v * s2 * dt / w],
                           [0, dt]])
         else:                                                      # limites para w -> 0
-            G = np.array([[1, 0, -v * dt * math.sin(th)],
-                          [0, 1,  v * dt * math.cos(th)],
+            G = np.array([[1, 0, -v * dt * s1],
+                          [0, 1,  v * dt * c1],
                           [0, 0, 1]])
-            V = np.array([[dt * math.cos(th), -0.5 * v * dt ** 2 * math.sin(th)],
-                          [dt * math.sin(th),  0.5 * v * dt ** 2 * math.cos(th)],
+            V = np.array([[dt * c1, -0.5 * v * dt ** 2 * s1],
+                          [dt * s1,  0.5 * v * dt ** 2 * c1],
                           [0, dt]])
         M = np.diag([ALFA1 * v ** 2 + ALFA2 * w ** 2,                       # linha 5
-                     ALFA3 * v ** 2 + ALFA4 * w ** 2])
+                     ALFA3 * v ** 2 + ALFA4 * w ** 2]) * (DT_REF / dt)
         self.mu = g_movimento(self.mu, v, w, dt)                            # linha 6
         self.Sigma = G @ self.Sigma @ G.T + V @ M @ V.T                     # linha 7
 
     # ---- Modelo de medicao h(mu, m_k) e Jacobiana H (linhas 11-13) --------
     @staticmethod
     def _h(mu, mk, com_rumo):
-        dx, dy = mk[0] - mu[0], mk[1] - mu[1]
+        """
+        Eq. 7.12/7.14, medindo a partir do MARCADOR (centro + offset para a frente).
+        Com OFFSET_MARCADOR_M = 0 e exatamente a linha 13 do livro.
+        """
+        d = OFFSET_MARCADOR_M
+        c, s = math.cos(mu[2]), math.sin(mu[2])
+        dx, dy = mk[0] - (mu[0] + d * c), mk[1] - (mu[1] + d * s)
         q = dx * dx + dy * dy                                               # linha 11
         sq = math.sqrt(q)
+        dr_dth = d * (dx * s - dy * c) / sq          # 0 quando o marcador esta no eixo
         if com_rumo:
             z_hat = np.array([sq, wrap(math.atan2(dy, dx) - mu[2]), mk[2]])  # linha 12
-            H = np.array([[-dx / sq, -dy / sq,  0],                          # linha 13
-                          [ dy / q,  -dx / q,  -1],
+            H = np.array([[-dx / sq, -dy / sq, dr_dth],                      # linha 13
+                          [ dy / q,  -dx / q,  -d * (dx * c + dy * s) / q - 1],
                           [ 0,        0,        0]])
         else:   # sem orientacao medida pela camera: so as linhas de r e s
             z_hat = np.array([sq, mk[2]])
-            H = np.array([[-dx / sq, -dy / sq, 0],
+            H = np.array([[-dx / sq, -dy / sq, dr_dth],
                           [ 0,        0,       0]])
         return z_hat, H
 
     # ---- Linhas 8-23: correcao com correspondencia por maxima verossimilhanca
     def correcao(self, z_t, mapa):
         """
-        z_t  = lista de features (r, phi, s); phi = None se a camera nao mede o rumo.
+        z_t  = lista de features (r, phi, s) de UM quadro; phi = None sem marcador azul.
         mapa = lista de marcos (m_x, m_y, m_s).
         Retorna o numero de features aceitas.
         """
+        n = max(1.0, len(z_t) / 2) if INFLAR_Q_POR_N else 1.0
         aceitas = 0
         for z in z_t:                                                       # linha 9
             com_rumo = z[1] is not None
             zi = np.array(z) if com_rumo else np.array([z[0], z[2]])
-            Q = np.diag([SIGMA_R ** 2, SIGMA_PHI ** 2, SIGMA_S ** 2] if com_rumo
-                        else [SIGMA_R ** 2, SIGMA_S ** 2])                  # linha 8
+            Q = np.diag([n * SIGMA_R ** 2, n * SIGMA_PHI ** 2, SIGMA_S ** 2] if com_rumo
+                        else [n * SIGMA_R ** 2, SIGMA_S ** 2])              # linha 8
 
+            mx, my = marcador_de(self.mu)
             melhor = None
             for mk in mapa:                                                 # linha 10
-                if (mk[0] - self.mu[0]) ** 2 + (mk[1] - self.mu[1]) ** 2 < 1e-6:
+                # marcos com assinatura incompativel nunca vencem o argmax: pula
+                if abs(mk[2] - z[2]) > 4 * SIGMA_S:
+                    continue
+                if (mk[0] - mx) ** 2 + (mk[1] - my) ** 2 < 1e-6:
                     continue
                 z_hat, H = self._h(self.mu, mk, com_rumo)
                 S = H @ self.Sigma @ H.T + Q                                # linha 14
@@ -199,15 +242,17 @@ class EKF:
             self.mu = self.mu + K @ nu                                      # linha 18
             self.mu[2] = wrap(self.mu[2])
             self.Sigma = (np.eye(3) - K @ H) @ self.Sigma                   # linha 19
+            self.Sigma = 0.5 * (self.Sigma + self.Sigma.T)   # mantem simetrica (numerico)
             aceitas += 1
         return aceitas                                     # linhas 21-23: mu_t, Sigma_t
 
-    def reinicializar(self, x, y, th=None, sigma_xy=0.05, sigma_th=math.radians(45)):
+    def reinicializar(self, xm, ym, th=None, sigma_xy=0.05, sigma_th=math.radians(45)):
+        """Nova crenca a partir do marcador visto pela camera (sequestro)."""
         if th is None:
             th = self.mu[2]
         else:
             sigma_th = math.radians(10)
-        self.mu = np.array([x, y, wrap(th)])
+        self.mu = np.array([*centro_de(xm, ym, th), wrap(th)])
         self.Sigma = np.diag([sigma_xy ** 2, sigma_xy ** 2, sigma_th ** 2])
 
 
@@ -220,8 +265,8 @@ class VisaoEKF:
       1. detecta o robo (marcador vermelho) e, se usar_rumo, o marcador azul da frente;
       2. detecta os poligonos: cada um vira uma feature (r, phi, s), com
          s = numero de vertices (a "forma" do Roteiro 2);
-      3. os cantos da mesa tambem viram features (s = 0); a camera e fixa, entao
-         nao precisam ser redetectados.
+      3. os cantos da mesa tambem viram features; a camera e fixa, entao nao precisam
+         ser redetectados.
     A identidade do marco NAO e decidida aqui: e o EKF que associa (Tabela 7.3).
     """
 
@@ -239,7 +284,7 @@ class VisaoEKF:
         self.raio_exclusao = raio_exclusao_px
         self.usar_rumo = usar_rumo
         self.contorno_mesa = contorno_mesa
-        self.previsto_px = tuple(origem_px)  # posicao prevista pelo EKF (atualizada pelo LocalizadorEKF)
+        self.previsto_px = tuple(origem_px)  # marcador previsto pelo EKF (LocalizadorEKF)
         self.gate_px = GATE_ROBO_PX
         self._candidatos = []                # (sequestro) posicoes longe aguardando confirmacao
         self._lock = threading.Lock()
@@ -338,12 +383,18 @@ class VisaoEKF:
             r = math.hypot(dx, dy)
             phi = wrap(math.atan2(dy, dx) - theta) if theta is not None else None
             z_t.append((r, phi, float(s)))
+        # "robo" = posicao do MARCADOR vista pela camera
         return {"t": time.time(), "robo": (rx, ry), "theta": theta, "z": z_t}
 
 
 # ---------------------------------------------------------------------------
 # Integracao com o controlador do professor (RF_posicao_rv.py)
 # ---------------------------------------------------------------------------
+COLUNAS_LOG = ["t", "controle", "x_ekf", "y_ekf", "th_ekf_deg", "sx", "sy", "sth_deg", "pxy",
+               "x_odo", "y_odo", "th_odo_deg", "v", "w", "x_cam", "y_cam",
+               "marcos_usados", "sequestro"]
+
+
 class LocalizadorEKF:
     """
     Ponte entre o EKF e o controlador (RF_posicao_rv.py, usado sem alteracoes):
@@ -351,29 +402,40 @@ class LocalizadorEKF:
       - obter_pose(): chamada a cada ciclo do controlador (20 Hz). Ela:
             1) processa as amostras de odometria da fila  -> predicao (linhas 2-7)
             2) pega a ultima medicao da camera            -> correcao (linhas 8-23)
-            3) devolve a pose do EKF {"x","y","th"(graus)} ao controlador_posicao.
+            3) devolve a pose do EKF {"x","y","th"(graus)}.
     Todo o EKF roda na thread do controlador.
+
+    O log (CSV + JSON com os waypoints) segue o formato do analisar_log.py.
+    controle = "ekf" (o controlador usa a pose do EKF) ou "odometria" (o controlador usa a
+    odometria e o EKF roda so para registro/comparacao).
     """
 
-    def __init__(self, ekf, visao=None, escala_odom=1.0, arquivo_log=None):
+    def __init__(self, ekf, visao=None, escala_odom=1.0, arquivo_log=None,
+                 controle="ekf", waypoints=None, meta_extra=None):
         self.ekf = ekf
         self.visao = visao
         self.escala_odom = escala_odom
+        self.controle = controle
         self.fila = deque()
         self.t_ant = None
-        self.odom = None                  # ultima odometria crua (x, y, th_deg)
+        self.odom = None                  # ultima odometria crua (x, y, th_deg, v, w)
         self.n_aceitas = 0
         self.cont_sequestro = 0
+        self._sequestro = 0
         self.hist = []                    # (x_ekf, y_ekf) para o plot ao vivo
         self.t0 = time.time()
         self._log_f = None
         if arquivo_log:
             os.makedirs(os.path.dirname(arquivo_log) or ".", exist_ok=True)
-            self._log_f = open(arquivo_log, "w", newline="")
+            self._log_f = open(arquivo_log, "w", newline="", encoding="utf-8")
             self._log = csv.writer(self._log_f)
-            self._log.writerow(["t", "x_ekf", "y_ekf", "th_ekf_deg", "sx", "sy", "sth_deg",
-                                "x_odo", "y_odo", "th_odo_deg", "x_cam", "y_cam",
-                                "features_aceitas"])
+            self._log.writerow(COLUNAS_LOG)
+            meta = {"controle": controle, "waypoints": [list(w) for w in (waypoints or [])],
+                    "escala_odometria": escala_odom, "offset_marcador_m": OFFSET_MARCADOR_M,
+                    "alfas": [ALFA1, ALFA2, ALFA3, ALFA4], "sigma_r": SIGMA_R,
+                    "inflar_q_por_n": INFLAR_Q_POR_N, **(meta_extra or {})}
+            with open(os.path.splitext(arquivo_log)[0] + ".json", "w", encoding="utf-8") as f:
+                json.dump(meta, f, indent=1)
             print(f"[EKF] log em {arquivo_log}")
 
     def receber_odom(self, x, y, th, v, w, t):
@@ -382,7 +444,7 @@ class LocalizadorEKF:
     def _predicao(self):
         while self.fila:
             x, y, th, v, w, t = self.fila.popleft()
-            self.odom = (x, y, th)
+            self.odom = (x, y, th, v, w)
             if self.t_ant is not None:
                 dt = t - self.t_ant
                 if 0 < dt <= DT_MAX:
@@ -396,12 +458,14 @@ class LocalizadorEKF:
         # EXTRA (fora do livro): recuperacao de robo sequestrado (so se ligada)
         if not DETECTAR_SEQUESTRO:
             return
-        erro = math.hypot(med["robo"][0] - self.ekf.mu[0], med["robo"][1] - self.ekf.mu[1])
+        mx, my = marcador_de(self.ekf.mu)
+        erro = math.hypot(med["robo"][0] - mx, med["robo"][1] - my)
         self.cont_sequestro = self.cont_sequestro + 1 if erro > DIST_SEQUESTRO_M else 0
         if self.cont_sequestro >= QUADROS_SEQUESTRO:
             print(f"[EKF] robo sequestrado (erro {erro:.2f} m): reinicializando pela camera.")
             self.ekf.reinicializar(med["robo"][0], med["robo"][1], med["theta"])
             self.cont_sequestro = 0
+            self._sequestro = 1
 
     def obter_pose(self):
         self._predicao()                               # 1) predicao
@@ -410,11 +474,11 @@ class LocalizadorEKF:
             self._correcao(med)                        # 2) correcao
         x, y, th = self.ekf.mu
         if self.visao is not None:
-            # a visao procura o robo perto de onde o EKF preve que ele esta;
+            # a visao procura o marcador perto de onde o EKF preve que ele esta;
             # a janela cresce com a incerteza (3 sigma), com minimo de GATE_ROBO_PX
             sxy = math.sqrt(max(self.ekf.Sigma[0, 0], self.ekf.Sigma[1, 1]))
             self.visao.gate_px = max(GATE_ROBO_PX, 3 * sxy * self.visao.px_por_m)
-            self.visao.previsto_px = self.visao.m_para_px((x, y))
+            self.visao.previsto_px = self.visao.m_para_px(marcador_de(self.ekf.mu))
         self.hist.append((x, y))
         self._registrar(med)
         return {"x": x, "y": y, "th": math.degrees(th)}  # 3) para o controlador
@@ -423,14 +487,19 @@ class LocalizadorEKF:
         if self._log_f is None:
             return
         x, y, th = self.ekf.mu
-        sx, sy, sth = np.sqrt(np.maximum(np.diag(self.ekf.Sigma), 0.0))
-        odo = [f"{v:.4f}" for v in self.odom] if self.odom else ["", "", ""]
-        cam = med["robo"] if med is not None else ("", "")
-        # x_odo/y_odo/th_odo = pose da odometria do firmware (sem EKF), mesmo referencial
-        self._log.writerow([f"{time.time() - self.t0:.3f}", f"{x:.4f}", f"{y:.4f}",
-                            f"{math.degrees(th):.2f}", f"{sx:.4f}", f"{sy:.4f}",
-                            f"{math.degrees(sth):.2f}", *odo, *cam,
-                            self.n_aceitas if med is not None else ""])
+        P = self.ekf.Sigma
+        sx, sy, sth = np.sqrt(np.maximum(np.diag(P), 0.0))
+        odo = [f"{v:.4f}" for v in self.odom] if self.odom else [""] * 5
+        if med is not None:   # camera ve o marcador; registra o CENTRO, comparavel ao EKF
+            cam = [f"{v:.4f}" for v in centro_de(*med["robo"], th)]
+            usados = self.n_aceitas
+        else:
+            cam, usados = ["", ""], ""
+        self._log.writerow([f"{time.time() - self.t0:.3f}", self.controle,
+                            f"{x:.4f}", f"{y:.4f}", f"{math.degrees(th):.2f}",
+                            f"{sx:.4f}", f"{sy:.4f}", f"{math.degrees(sth):.2f}",
+                            f"{P[0, 1]:.3e}", *odo, *cam, usados, self._sequestro])
+        self._sequestro = 0
 
     def fechar(self):
         if self._log_f is not None:

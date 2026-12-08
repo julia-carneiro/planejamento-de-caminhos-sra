@@ -167,7 +167,9 @@ def enviar_para_robo(waypoints, porta, baud, ctx_ekf=None, ax=None):
                          contorno_mesa=ctx_ekf["contorno_mesa"])
         filtro = EKF(inicio[0], inicio[1], 0.0)    # robo sempre comeca olhando para +x
         log = os.path.join(PASTA_LOGS, time.strftime("ekf_%Y%m%d_%H%M%S.csv"))
-        loc = LocalizadorEKF(filtro, visao, escala_odom=ESCALA_ODOMETRIA, arquivo_log=log)
+        loc = LocalizadorEKF(filtro, visao, escala_odom=ESCALA_ODOMETRIA, arquivo_log=log,
+                             controle="ekf", waypoints=[inicio[:2]] + alvos,
+                             meta_extra={"px_por_m": ctx_ekf["px_por_m"]})
 
     try:
         robo = ClienteRobo(porta, baud, localizador=None)   # EKF so entra apos o <Z>
