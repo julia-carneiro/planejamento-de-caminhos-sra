@@ -25,7 +25,7 @@ BAUD_RATE = int(os.environ.get("RF_BAUD", "115200"))    # 115200 = padrão do RF
 TIMEOUT_POR_PONTO_S = 20.0          # timeout de cada waypoint (rf.executar_trajetoria)
 TESTE_SEM_ROBO = False
 MAX_WAYPOINTS = 10
-RAIO_ROBO_PX = 30
+RAIO_ROBO_PX = 40
 RAIO_EXCLUSAO_ROBO_PX = 60 # contornos dentro desse raio do robô são ignorados como obstáculo
 FATOR_ODOMETRIA = 0.60 / 0.80
 

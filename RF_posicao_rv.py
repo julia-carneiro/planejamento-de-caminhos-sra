@@ -30,16 +30,16 @@ ROBOT_R = 0.0425        # raio da roda [m]
 ROBOT_L = 0.175         # distância entre rodas [m]
 
 # ---- Ganhos (roteiro Sec. 4.5) ----
-K_l   = 0.6             # ganho de deslocamento              (eq. 38)
-K_th  = 0.4             # ganho de orientação                (eq. 39)
+K_l   = 0.5             # ganho de deslocamento              (eq. 38)
+K_th  = 0.2             # ganho de orientação                (eq. 39)
 
 # ---- Histerese (resolve oscilação GIRAR<->ANDAR) ----
 DELTA_GIRAR  = 0.15     # rad ≈ 8.6° — entra em ANDAR quando |Δθ| < isto
 DELTA_REGIAR = 0.45     # rad ≈ 25.8° — volta a GIRAR se |Δθ| > isto
 
 # ---- Saturação (roteiro Sec. 4.6) ----
-V_MAX = 0.3             # m/s                                (eq. 41)
-W_MAX = 1.0             # rad/s                              (eq. 42)
+V_MAX = 0.1             # m/s                                (eq. 41)
+W_MAX = 0.5             # rad/s                              (eq. 42)
 
 # ---- Tolerâncias (roteiro Sec. 3) ----
 EPS_P  = 0.03           # tol_pos [m]                        (eq. 16)
