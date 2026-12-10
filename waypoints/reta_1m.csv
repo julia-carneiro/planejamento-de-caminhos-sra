@@ -1,6 +1,4 @@
-# Exp. 2 - reta de 1 m. Formato: x,y,th_graus (metros, referencial do robo na partida:
-# x = frente inicial, y = esquerda do robo). Partida: robo a ~30 cm da borda direita da
-# mesa, de frente para a esquerda da imagem. Ocupa 1,0 m x 0 m.
+# Exp. 2 - reta de 1 m. x,y,th_graus. Partida perto da borda esquerda, robo virado para a direita da tela.
 0.25,0.00,0
 0.50,0.00,0
 0.75,0.00,0

@@ -1,12 +1,12 @@
 """
 Analise dos logs do EKF (logs/*.csv) para o artigo.
 
-  python analisar_log.py logs/exp2_reta_ekf_*.csv --real 1.01,0.02 0.99,-0.01 --resumo exp2.csv
+  python analisar_log.py logs/exp2_reta_*.csv --resumo exp2.csv
 
 Por ensaio gera <log>_analise.png (trajetoria + series no tempo) e imprime as metricas.
 Com mais de um log gera tambem comparacao.png (trajetorias da camera, cor = modo de controle).
---real: posicao final medida com trena (x,y em metros, referencial do robo na partida),
-uma por log, na mesma ordem. E a unica referencia independente da camera.
+Referencia: a posicao do robo vista pela camera (de cima, nao acumula erro). Opcional:
+--real x,y (metros, em ordem, um por log) se quiser comparar com uma medida de trena.
 """
 import argparse
 import csv
@@ -41,6 +41,7 @@ def carregar(caminho):
     d["controle"] = linhas[0].get("controle") or "ekf"
     meta_arq = os.path.splitext(caminho)[0] + ".json"
     d["meta"] = json.load(open(meta_arq, encoding="utf-8")) if os.path.exists(meta_arq) else None
+    d["controlador"] = (d["meta"] or {}).get("controlador", "posicao")
     return d
 
 
@@ -72,7 +73,8 @@ def metricas(d, real=None):
     odo = np.column_stack([d["x_odo"], d["y_odo"]])
     tem_cam = ~np.isnan(d["x_cam"])
     cam = np.column_stack([d["x_cam"], d["y_cam"]])[tem_cam]
-    m = {"controle": d["controle"], "tempo_s": d["t"][-1] - d["t"][0]}
+    m = {"controlador": d["controlador"], "controle": d["controle"],
+         "tempo_s": d["t"][-1] - d["t"][0]}
 
     lat_ekf = dist_polilinha(ekf, plano)
     m["desvio_ekf_medio_cm"] = 100 * lat_ekf.mean()
@@ -87,6 +89,16 @@ def metricas(d, real=None):
         m["erro_final_ekf_cam_cm"] = 100 * np.hypot(*(ekf[-1] - cam[-1]))
         m["erro_final_odo_cam_cm"] = 100 * np.hypot(*(odo[-1] - cam[-1]))
         m["chegada_cam_cm"] = 100 * np.hypot(*(cam[-1] - plano[-1]))
+        # distancia pela camera / odometria bruta
+        esc = (d["meta"] or {}).get("escala_odometria", 1.0)
+        odo_c = odo[tem_cam]
+        ok = ~np.isnan(odo_c).any(axis=1)
+        if ok.sum() > 2:
+            d_cam = np.hypot(*(cam[ok] - cam[ok][0]).T)
+            d_odo = np.hypot(*(odo_c[ok] - odo_c[ok][0]).T) / esc
+            sel = d_odo > 0.2
+            if sel.any():
+                m["escala_odom_sugerida"] = float(np.median(d_cam[sel] / d_odo[sel]))
         usados = d["marcos_usados"][tem_cam]
         m["obs_rejeitadas_pct"] = 100 * np.mean(usados == 0)
     if real is not None:
@@ -95,6 +107,12 @@ def metricas(d, real=None):
         m["chegada_real_cm"] = 100 * np.hypot(*(real - plano[-1]))
         if len(cam):
             m["erro_final_cam_real_cm"] = 100 * np.hypot(*(cam[-1] - real))
+    wps = d["meta"]["waypoints"] if d["meta"] else []
+    if wps and len(wps[-1]) >= 3:
+        th_d = wps[-1][2]
+        dif = lambda a: (a - th_d + 180.0) % 360.0 - 180.0
+        m["erro_th_final_ekf_graus"] = abs(dif(d["th_ekf_deg"][-1]))
+        m["erro_th_final_odo_graus"] = abs(dif(d["th_odo_deg"][-1]))
     m["sd_final_x_cm"] = 100 * d["sx"][-1]
     m["sd_final_y_cm"] = 100 * d["sy"][-1]
     m["sd_final_th_graus"] = d["sth_deg"][-1]
@@ -198,7 +216,8 @@ def figura_ensaio(d, nome, real=None, saida=None):
         _estilo(ax)
         ax.set_ylim(bottom=0)
 
-    fig.suptitle(f"{nome} — {ROTULO_CONTROLE.get(d['controle'], d['controle'])}",
+    fig.suptitle(f"{nome} — controlador de {d['controlador']}, "
+                 f"{ROTULO_CONTROLE.get(d['controle'], d['controle'])}",
                  fontsize=12, x=0.01, ha="left")
     fig.tight_layout()
     if saida:
@@ -224,7 +243,8 @@ def figura_comparacao(dados, saida):
         if real is not None:
             ax.plot(*real, "P", color=cores.get(c, "black"), markersize=9,
                     markeredgecolor="white", markeredgewidth=1)
-    ax.plot([], [], "P", color="black", label="final medido (trena)")
+    if any(real is not None for _, _, real in dados):
+        ax.plot([], [], "P", color="black", label="final medido (trena)")
     ax.set_aspect("equal", adjustable="datalim")
     ax.set_xlabel("x (m) — frente inicial do robô")
     ax.set_ylabel("y (m) — esquerda")
@@ -239,7 +259,8 @@ def figura_comparacao(dados, saida):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("logs", nargs="+", help="CSVs do EKF (aceita curinga, ex.: logs/exp2_*.csv)")
-    ap.add_argument("--real", nargs="*", default=[], help="posicao final medida 'x,y' por log, em ordem")
+    ap.add_argument("--real", nargs="*", default=[],
+                    help="(opcional) posicao final 'x,y' em metros por log, em ordem")
     ap.add_argument("--resumo", help="salva as metricas de todos os logs neste CSV")
     ap.add_argument("--mostrar", action="store_true", help="abre as figuras na tela")
     args = ap.parse_args()
@@ -261,19 +282,22 @@ def main():
         linhas.append({"ensaio": nome, **m})
         print(f"\n== {nome}")
         for k, v in m.items():
-            print(f"  {k:26s} {v:.2f}" if isinstance(v, float) else f"  {k:26s} {v}")
+            print(f"  {k:30s} {v:.2f}" if isinstance(v, float) else f"  {k:30s} {v}")
 
     if len(dados) > 1:
         saida = os.path.join(os.path.dirname(arquivos[0]) or ".", "comparacao.png")
         figura_comparacao(dados, saida)
         print(f"\nComparacao: {saida}")
-        chaves = [k for k in linhas[0] if isinstance(linhas[0][k], float)]
-        for modo in sorted({l["controle"] for l in linhas}):
-            grupo = [l for l in linhas if l["controle"] == modo]
+        chaves = list(dict.fromkeys(k for l in linhas for k in l if isinstance(l[k], float)))
+        grupo_de = lambda l: f"{l['controlador']}/{l['controle']}"
+        for modo in sorted({grupo_de(l) for l in linhas}):
+            grupo = [l for l in linhas if grupo_de(l) == modo]
             print(f"\n== media ± desvio ({modo}, n={len(grupo)})")
             for k in chaves:
                 v = np.array([l.get(k, np.nan) for l in grupo], dtype=float)
-                print(f"  {k:26s} {np.nanmean(v):.2f} ± {np.nanstd(v):.2f}")
+                if np.isnan(v).all():
+                    continue
+                print(f"  {k:30s} {np.nanmean(v):.2f} ± {np.nanstd(v):.2f}")
 
     if args.resumo:
         chaves = list(dict.fromkeys(k for l in linhas for k in l))

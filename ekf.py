@@ -102,6 +102,7 @@ N_CONFIRMA = 8
 DIST_SEQUESTRO_M = 0.15
 QUADROS_SEQUESTRO = 10
 
+FPS_VIDEO = 10
 DT_MAX = 0.5                   # s; lacunas maiores na odometria nao sao integradas
 
 
@@ -292,6 +293,14 @@ class VisaoEKF:
         self._rodando = False
         self._cap = None
         self._thread = None
+        self._video = None
+        self._arq_video = None
+        self.plano_px = []
+        self.trilha_cam = []
+        self.trilha_ekf = []
+        self.trilha_odo = []
+        self.ultimo_quadro = None
+        self.t_inicio = None
 
     def m_para_px(self, p):
         return real_para_pixel([p], self.px_por_m, origem=self.origem)[0]
@@ -311,12 +320,74 @@ class VisaoEKF:
               f"({self.n_poligonos} poligonos + {len(self.cantos_px)} cantos da mesa).")
         return True
 
+    def gravar(self, arquivo_video, plano_m):
+        self._arq_video = arquivo_video
+        self.plano_px = [tuple(map(float, self.m_para_px(p[:2]))) for p in plano_m]
+
     def parar(self):
         self._rodando = False
         if self._thread is not None:
             self._thread.join(timeout=1.0)
         if self._cap is not None:
             self._cap.release()
+        if self._video is not None:
+            self._video.release()
+            self._video = None
+            print(f"[EKF] video salvo em {self._arq_video}")
+        if self._arq_video and self.ultimo_quadro is not None:
+            final = os.path.splitext(self._arq_video)[0] + "_final.png"
+            cv2.imwrite(final, self.ultimo_quadro)
+            print(f"[EKF] imagem final em {final}")
+
+    def _desenhar(self, frame, med):
+        img = frame.copy()
+        pts = lambda l: np.array(l, dtype=np.int32).reshape(-1, 1, 2)
+        if len(self.plano_px) > 1:
+            cv2.polylines(img, [pts(self.plano_px)], False, (0, 215, 255), 2, cv2.LINE_AA)
+        for p in self.plano_px:
+            cv2.circle(img, tuple(map(int, p)), 6, (0, 215, 255), -1, cv2.LINE_AA)
+        for trilha, cor in ((self.trilha_odo, (48, 114, 244)), (self.trilha_ekf, (224, 125, 37))):
+            if len(trilha) > 1:
+                cv2.polylines(img, [pts(trilha)], False, cor, 2, cv2.LINE_AA)
+        for p in self.trilha_cam[::2]:
+            cv2.circle(img, tuple(map(int, p)), 3, (0, 220, 0), -1, cv2.LINE_AA)
+        if med is not None:
+            cv2.circle(img, tuple(map(int, self.m_para_px(med["robo"]))), 9, (0, 220, 0), 2, cv2.LINE_AA)
+        if self.trilha_ekf:
+            cv2.circle(img, tuple(map(int, self.trilha_ekf[-1])), 6, (224, 125, 37), -1, cv2.LINE_AA)
+        legenda = [("waypoints", (0, 215, 255)), ("camera", (0, 220, 0)),
+                   ("EKF", (224, 125, 37)), ("odometria", (48, 114, 244))]
+        cv2.rectangle(img, (5, 5), (190, 30 + 22 * len(legenda)), (0, 0, 0), -1)
+        t = time.time() - (self.t_inicio or time.time())
+        cv2.putText(img, f"t = {t:5.1f} s", (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+        for i, (nome, cor) in enumerate(legenda):
+            y = 46 + 22 * i
+            cv2.line(img, (12, y - 5), (34, y - 5), cor, 3)
+            cv2.putText(img, nome, (42, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+        return img
+
+    def _gravar_quadro(self, frame, med):
+        if not self._arq_video:
+            return
+        if med is not None:
+            self.trilha_cam.append(tuple(map(float, self.m_para_px(med["robo"]))))
+        img = self._desenhar(frame, med)
+        self.ultimo_quadro = img
+        if self._video is None:
+            h, w = img.shape[:2]
+            self._video = cv2.VideoWriter(self._arq_video, cv2.VideoWriter_fourcc(*"mp4v"),
+                                          FPS_VIDEO, (w, h))
+            self._quadros_video = 0
+            self._t_video = time.time()
+            if not self._video.isOpened():
+                print("[EKF] nao consegui abrir o video; so a imagem final sera salva.")
+        if self._video.isOpened():
+            # repete quadros para o video ficar em tempo real
+            alvo = int((time.time() - self._t_video) * FPS_VIDEO) + 1
+            while self._quadros_video < alvo:
+                self._video.write(img)
+                self._quadros_video += 1
 
     def _loop(self):
         while self._rodando:
@@ -328,6 +399,11 @@ class VisaoEKF:
             if med is not None:
                 with self._lock:
                     self._ultima = med
+            try:
+                self._gravar_quadro(frame, med)
+            except Exception as e:
+                print(f"[EKF] erro gravando video: {e}")
+                self._arq_video = None
 
     def pegar(self):
         """Ultima medicao ainda nao usada (ou None)."""
@@ -444,7 +520,8 @@ class LocalizadorEKF:
     def _predicao(self):
         while self.fila:
             x, y, th, v, w, t = self.fila.popleft()
-            self.odom = (x, y, th, v, w)
+            k = self.escala_odom
+            self.odom = (x * k, y * k, th, v * k, w)
             if self.t_ant is not None:
                 dt = t - self.t_ant
                 if 0 < dt <= DT_MAX:
@@ -479,6 +556,11 @@ class LocalizadorEKF:
             sxy = math.sqrt(max(self.ekf.Sigma[0, 0], self.ekf.Sigma[1, 1]))
             self.visao.gate_px = max(GATE_ROBO_PX, 3 * sxy * self.visao.px_por_m)
             self.visao.previsto_px = self.visao.m_para_px(marcador_de(self.ekf.mu))
+            if self.visao.t_inicio is None:
+                self.visao.t_inicio = time.time()
+            self.visao.trilha_ekf.append(tuple(map(float, self.visao.previsto_px)))
+            if self.odom is not None:
+                self.visao.trilha_odo.append(tuple(map(float, self.visao.m_para_px(self.odom[:2]))))
         self.hist.append((x, y))
         self._registrar(med)
         return {"x": x, "y": y, "th": math.degrees(th)}  # 3) para o controlador

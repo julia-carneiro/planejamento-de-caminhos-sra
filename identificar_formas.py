@@ -3,9 +3,11 @@ import numpy as np
 import math
 import platform
 
+from config_maquina import CAM_INDEX as _CAM_LOCAL
+
 MIN_AREA = 500
 EPSILON_FACTOR = 0.018
-CAM_INDEX = 1
+CAM_INDEX = _CAM_LOCAL
 
 COMPRIMENTO_MESA_M = 2.5
 LARGURA_MESA_M = 1.2
@@ -21,6 +23,7 @@ def abrir_camera(indice=CAM_INDEX, largura=640, altura=480):
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
 
+FAIXAS_AZUL = [((100, 150, 80), (130, 255, 255))]
 FAIXAS_VERMELHO = [((0, 140, 100), (10, 255, 255)), ((170, 140, 100), (180, 255, 255))]
 
 def detectar_robo(frame):
@@ -33,7 +36,11 @@ def detectar_candidatos_robo(frame):
 
 def detectar_frente_robo(frame):
     """Marcador AZUL na frente do robo (opcional, usado pelo EKF para medir a orientacao)."""
-    return _detectar_marcador(frame, [((100, 150, 80), (130, 255, 255))])
+    return _detectar_marcador(frame, FAIXAS_AZUL)
+
+def detectar_azuis(frame):
+    """Todas as manchas azuis (maior primeiro)."""
+    return _detectar_marcador(frame, FAIXAS_AZUL, todos=True)
 
 def _detectar_marcador(frame, faixas_hsv, todos=False):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)

@@ -3,3 +3,5 @@ venv/
 __pycache__/
 *.pyc
 .vscode/
+config_local.json
+logs/
