@@ -1,0 +1,43 @@
+{
+ "controle": "ekf",
+ "waypoints": [
+  [
+   0.0,
+   0.0
+  ],
+  [
+   0.5,
+   0.0
+  ],
+  [
+   0.5,
+   0.4
+  ],
+  [
+   0.0,
+   0.4
+  ],
+  [
+   0.0,
+   0.0
+  ]
+ ],
+ "escala_odometria": 1.08,
+ "offset_marcador_m": 0.0,
+ "alfas": [
+  1.2,
+  0.1,
+  4.0,
+  2.5
+ ],
+ "sigma_r": 0.02,
+ "inflar_q_por_n": true,
+ "nome": "exp1_quadrado_r1",
+ "controlador": "posicao",
+ "px_por_m": 480.26707316905237,
+ "origem_px": [
+  458.0,
+  375.0
+ ],
+ "sequestro_ligado": false
+}

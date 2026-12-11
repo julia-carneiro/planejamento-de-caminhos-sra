@@ -1,0 +1,47 @@
+{
+ "controle": "ekf",
+ "waypoints": [
+  [
+   0.0,
+   0.0
+  ],
+  [
+   0.2,
+   0.05
+  ],
+  [
+   0.4,
+   0.18
+  ],
+  [
+   0.6,
+   0.22
+  ],
+  [
+   0.8,
+   0.15
+  ],
+  [
+   1.0,
+   0.0
+  ]
+ ],
+ "escala_odometria": 1.08,
+ "offset_marcador_m": 0.0,
+ "alfas": [
+  1.2,
+  0.1,
+  4.0,
+  2.5
+ ],
+ "sigma_r": 0.02,
+ "inflar_q_por_n": true,
+ "nome": "exp3_curva",
+ "controlador": "posicao",
+ "px_por_m": 480.26707316905237,
+ "origem_px": [
+  172.0,
+  349.0
+ ],
+ "sequestro_ligado": false
+}
