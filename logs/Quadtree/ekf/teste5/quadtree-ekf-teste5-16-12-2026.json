@@ -1,0 +1,47 @@
+{
+ "controle": "ekf",
+ "waypoints": [
+  [
+   0.0,
+   0.0
+  ],
+  [
+   0.704,
+   -0.0975
+  ],
+  [
+   1.114,
+   -0.249375
+  ],
+  [
+   1.134,
+   -0.249375
+  ],
+  [
+   1.284,
+   -0.22125
+  ],
+  [
+   1.638,
+   0.102
+  ]
+ ],
+ "escala_odometria": 1.08,
+ "offset_marcador_m": 0.0,
+ "alfas": [
+  4.0,
+  2.0,
+  4.0,
+  20.0
+ ],
+ "sigma_r": 0.02,
+ "inflar_q_por_n": true,
+ "nome": "planejado",
+ "controlador": "posicao",
+ "px_por_m": 500.0,
+ "origem_px": [
+  188.0,
+  390.0
+ ],
+ "sequestro_ligado": false
+}

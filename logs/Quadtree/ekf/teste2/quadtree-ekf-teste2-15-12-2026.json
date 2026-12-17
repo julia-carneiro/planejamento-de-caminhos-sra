@@ -1,0 +1,43 @@
+{
+ "controle": "ekf",
+ "waypoints": [
+  [
+   0.0,
+   0.0
+  ],
+  [
+   1.082,
+   0.352
+  ],
+  [
+   1.402,
+   0.352
+  ],
+  [
+   1.382,
+   -0.08675
+  ],
+  [
+   1.248,
+   -0.34
+  ]
+ ],
+ "escala_odometria": 1.08,
+ "offset_marcador_m": 0.0,
+ "alfas": [
+  4.0,
+  2.0,
+  4.0,
+  20.0
+ ],
+ "sigma_r": 0.02,
+ "inflar_q_por_n": true,
+ "nome": "exp4_r1",
+ "controlador": "posicao",
+ "px_por_m": 500.0,
+ "origem_px": [
+  179.0,
+  401.0
+ ],
+ "sequestro_ligado": false
+}

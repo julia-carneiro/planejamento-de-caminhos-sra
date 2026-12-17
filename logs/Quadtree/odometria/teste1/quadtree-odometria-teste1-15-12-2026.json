@@ -1,0 +1,43 @@
+{
+ "controle": "odometria",
+ "waypoints": [
+  [
+   0.0,
+   0.0
+  ],
+  [
+   1.414,
+   0.261875
+  ],
+  [
+   1.564,
+   0.2675
+  ],
+  [
+   1.724,
+   -0.0475
+  ],
+  [
+   1.41,
+   -0.262
+  ]
+ ],
+ "escala_odometria": 1.08,
+ "offset_marcador_m": 0.0,
+ "alfas": [
+  4.0,
+  2.0,
+  4.0,
+  20.0
+ ],
+ "sigma_r": 0.02,
+ "inflar_q_por_n": true,
+ "nome": "planejado_r1",
+ "controlador": "posicao",
+ "px_por_m": 500.0,
+ "origem_px": [
+  158.0,
+  415.0
+ ],
+ "sequestro_ligado": false
+}

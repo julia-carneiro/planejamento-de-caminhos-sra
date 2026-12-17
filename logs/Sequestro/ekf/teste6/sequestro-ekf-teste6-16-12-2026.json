@@ -1,0 +1,43 @@
+{
+ "controle": "ekf",
+ "waypoints": [
+  [
+   0.0,
+   0.0
+  ],
+  [
+   0.616,
+   -0.2395
+  ],
+  [
+   1.236,
+   -0.18325
+  ],
+  [
+   1.456,
+   0.098
+  ],
+  [
+   1.588,
+   0.03
+  ]
+ ],
+ "escala_odometria": 1.08,
+ "offset_marcador_m": 0.0,
+ "alfas": [
+  4.0,
+  2.0,
+  4.0,
+  20.0
+ ],
+ "sigma_r": 0.02,
+ "inflar_q_por_n": true,
+ "nome": "sequestro_r2",
+ "controlador": "posicao",
+ "px_por_m": 500.0,
+ "origem_px": [
+  152.0,
+  364.0
+ ],
+ "sequestro_ligado": true
+}

@@ -1,0 +1,47 @@
+{
+ "controle": "ekf",
+ "waypoints": [
+  [
+   0.0,
+   0.0
+  ],
+  [
+   0.958,
+   -0.1465
+  ],
+  [
+   1.308,
+   -0.253375
+  ],
+  [
+   1.328,
+   -0.253375
+  ],
+  [
+   1.638,
+   -0.169
+  ],
+  [
+   1.762,
+   0.066
+  ]
+ ],
+ "escala_odometria": 1.08,
+ "offset_marcador_m": 0.0,
+ "alfas": [
+  4.0,
+  2.0,
+  4.0,
+  20.0
+ ],
+ "sigma_r": 0.02,
+ "inflar_q_por_n": true,
+ "nome": "apresentacao_1",
+ "controlador": "posicao",
+ "px_por_m": 500.0,
+ "origem_px": [
+  101.0,
+  388.0
+ ],
+ "sequestro_ligado": false
+}
