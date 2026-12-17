@@ -37,16 +37,16 @@ K_l  = 0.6          # ganho de deslocamento          (eq. 56)
 K_th = 0.4          # ganho de orientação            (eq. 57)
 
 # ---- Histerese (resolve oscilação GIRAR<->ANDAR) ----
-DELTA_GIRAR  = 0.15     # rad ≈ 8.6°  — entra em ANDAR
-DELTA_REGIAR = 0.45     # rad ≈ 25.8° — volta a GIRAR
+DELTA_GIRAR  = 0.1     # rad ≈ 8.6°  — entra em ANDAR
+DELTA_REGIAR = 0.17     # rad ≈ 25.8° — volta a GIRAR
 
 # ---- Saturação (roteiro Sec. 4.6 aplicada também aqui) ----
-V_MAX = 0.4
-W_MAX = 0.7
+V_MAX = 0.2
+W_MAX = 1.0
 
 # ---- Tolerâncias (roteiro Sec. 3) ----
 EPS_P  = 0.03              # tol_pos [m]   (eq. 16)
-EPS_TH = math.pi / 90.0    # tol_ang [rad] (eq. 18) ≈ 2°
+EPS_TH = (math.pi)*3 / 90.0    # tol_ang [rad] (eq. 18) ≈ 2°
 
 # ---- Limites do link serial ----
 LINK_V_MAX = 0.5
