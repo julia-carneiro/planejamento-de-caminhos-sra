@@ -1,34 +1,3 @@
-"""
-Roteiro 3 - Localizacao por EKF seguindo Thrun, Burgard & Fox, "Probabilistic Robotics",
-secoes 7.4 e 7.5:
-
-  Tabela 7.2  EKF_localization_known_correspondences  (predicao + correcao por marco)
-  Tabela 7.3  EKF_localization                        (correspondencia por maxima verossimilhanca)
-
-Este arquivo implementa a Tabela 7.3 (que contem a 7.2) com a notacao do livro:
-  mu, Sigma           crenca gaussiana da pose (x, y, theta) do CENTRO DO EIXO das rodas
-  u_t = (v, w)        modelo de movimento por VELOCIDADE (secao 5.3), v e w vindos dos encoders
-  z_t^i = (r, phi, s) cada marco visto: distancia, rumo e assinatura
-  m = [(m_x, m_y, m_s)]  mapa de marcos (pontos) com posicao e assinatura conhecidas
-
-Ajustes em relacao ao livro (todos documentados no codigo):
-  * ruido de movimento normalizado pelo periodo (independe da taxa da odometria);
-  * Q inflado por N/2 (N = features do quadro): todas vem da MESMA deteccao do robo
-    na imagem, entao nao sao independentes (a eq. 7.16 supoe independencia);
-  * marcador da camera deslocado do centro do eixo (OFFSET_MARCADOR_M), o que tambem
-    torna theta observavel pelas distancias quando o offset nao e zero.
-
-Pecas:
-  EKF             -> predicao() = linhas 2-7;  correcao() = linhas 8-23.
-  VisaoEKF        -> thread da camera: gera as features z_t^i a cada quadro.
-  LocalizadorEKF  -> ponte com o controlador (RF_posicao_rv.py): recebe a odometria do
-                     robo, roda o EKF e fornece a pose corrigida. Grava CSV + JSON no
-                     formato lido pelo analisar_log.py.
-
-Referencial do mundo: o mesmo dos waypoints (calibracao.pixel_para_real):
-origem = posicao inicial do marcador, X = direita da tela (o robo sempre comeca olhando
-para +x), Y = cima da tela, theta anti-horario, theta inicial = 0.
-"""
 import csv
 import json
 import math
@@ -51,12 +20,17 @@ from calibracao import pixel_para_real, real_para_pixel
 # O livro soma M a cada passo, o que faz a incerteza depender da taxa de predicao.
 # Aqui M e multiplicado por DT_REF/dt: os alfas valem "por passo de DT_REF" e o
 # resultado e o mesmo com odometria a 20, 50 ou 100 Hz. Com DT_REF = 0,01 s:
-#   ~5 cm de desvio por metro andado, ~5 graus por metro andado, ~10% do angulo girado.
+#   a 0,1 m/s: ~6 cm e ~4 graus de desvio por metro andado;
+#   girando a 0,3 rad/s: ~25% do angulo girado e ~8 cm de deslocamento por radiano.
+# Ajustados reprocessando os logs de 11/12 (exp1-4): com os valores antigos
+# (1,2 / 0,1 / 4 / 2,5) so 42% das posicoes da camera caiam na elipse de 95% do EKF
+# (superconfiante); com estes, 74% (offset do marcador = 0). Nos giros no lugar o
+# marcador anda 1-9 cm na camera, dai ALFA2 e ALFA4 bem maiores que os do livro.
 DT_REF = 0.01
-ALFA1 = 1.2     # ruido em v devido a v
-ALFA2 = 0.1     # ruido em v devido a w
+ALFA1 = 4.0     # ruido em v devido a v
+ALFA2 = 2.0     # ruido em v devido a w  (o centro desliza quando o robo gira)
 ALFA3 = 4.0     # ruido em w devido a v  (derrapagem ao andar)
-ALFA4 = 2.5     # ruido em w devido a w  (derrapagem ao girar)
+ALFA4 = 20.0    # ruido em w devido a w  (derrapagem ao girar)
 
 # Linha 8: Q_t = diag(sigma_r^2, sigma_phi^2, sigma_s^2), para UM quadro da camera.
 SIGMA_R = 0.02                 # m
@@ -72,6 +46,10 @@ INFLAR_Q_POR_N = True
 # Distancia (m) do centro do eixo das rodas ate o marcador vermelho, para a FRENTE.
 # 0 = marcador sobre o eixo. Meca no robo: se estiver errado, girar no lugar parece
 # translacao para a camera.
+# So use valor diferente de 0 depois de MEDIR com regua (distancia, na direcao da frente,
+# do meio das duas rodas ao centro do marcador). Um valor errado e pior que 0: com offset,
+# o EKF corrige theta pela posicao do marcador, e nos giros no lugar um offset errado
+# entorta theta. Melhor ainda: colar o marcador sobre o meio do eixo das rodas.
 OFFSET_MARCADOR_M = 0.0
 
 # Pose inicial
@@ -120,18 +98,15 @@ def centroide(poly):
 
 
 def marcador_de(mu):
-    """Posicao do marcador da camera dada a pose do centro do eixo."""
     return (mu[0] + OFFSET_MARCADOR_M * math.cos(mu[2]),
             mu[1] + OFFSET_MARCADOR_M * math.sin(mu[2]))
 
 
 def centro_de(xm, ym, th):
-    """Inversa de marcador_de: centro do eixo a partir do marcador e de theta."""
     return xm - OFFSET_MARCADOR_M * math.cos(th), ym - OFFSET_MARCADOR_M * math.sin(th)
 
 
 def g_movimento(mu, v, w, dt):
-    """Linha 6: modelo de movimento por velocidade (eq. 7.6), sem ruido."""
     x, y, th = mu
     if abs(w) > 1e-6:
         r = v / w
@@ -201,11 +176,6 @@ class EKF:
 
     # ---- Linhas 8-23: correcao com correspondencia por maxima verossimilhanca
     def correcao(self, z_t, mapa):
-        """
-        z_t  = lista de features (r, phi, s) de UM quadro; phi = None sem marcador azul.
-        mapa = lista de marcos (m_x, m_y, m_s).
-        Retorna o numero de features aceitas.
-        """
         n = max(1.0, len(z_t) / 2) if INFLAR_Q_POR_N else 1.0
         aceitas = 0
         for z in z_t:                                                       # linha 9
@@ -261,16 +231,6 @@ class EKF:
 # Visao: features z_t^i = (r, phi, s) a cada quadro
 # ---------------------------------------------------------------------------
 class VisaoEKF:
-    """
-    Thread da camera. A cada quadro:
-      1. detecta o robo (marcador vermelho) e, se usar_rumo, o marcador azul da frente;
-      2. detecta os poligonos: cada um vira uma feature (r, phi, s), com
-         s = numero de vertices (a "forma" do Roteiro 2);
-      3. os cantos da mesa tambem viram features; a camera e fixa, entao nao precisam
-         ser redetectados.
-    A identidade do marco NAO e decidida aqui: e o EKF que associa (Tabela 7.3).
-    """
-
     def __init__(self, px_por_m, origem_px, marcos_px, cantos_px=(),
                  raio_exclusao_px=60, usar_rumo=False, contorno_mesa=None):
         """marcos_px = [(u, v, s)] poligonos do mapa; cantos_px = [(u, v)]."""
@@ -406,13 +366,11 @@ class VisaoEKF:
                 self._arq_video = None
 
     def pegar(self):
-        """Ultima medicao ainda nao usada (ou None)."""
         with self._lock:
             med, self._ultima = self._ultima, None
         return med
 
     def _escolher_robo(self, cands):
-        """Escolhe, entre as manchas vermelhas, a que e o robo (ou None)."""
         if self.contorno_mesa is not None:
             cands = [c for c in cands if cv2.pointPolygonTest(
                 self.contorno_mesa, (float(c[0]), float(c[1])), False) >= 0]
@@ -472,20 +430,6 @@ COLUNAS_LOG = ["t", "controle", "x_ekf", "y_ekf", "th_ekf_deg", "sx", "sy", "sth
 
 
 class LocalizadorEKF:
-    """
-    Ponte entre o EKF e o controlador (RF_posicao_rv.py, usado sem alteracoes):
-      - receber_odom(): chamada pela thread serial a cada <O,...>; so enfileira a amostra;
-      - obter_pose(): chamada a cada ciclo do controlador (20 Hz). Ela:
-            1) processa as amostras de odometria da fila  -> predicao (linhas 2-7)
-            2) pega a ultima medicao da camera            -> correcao (linhas 8-23)
-            3) devolve a pose do EKF {"x","y","th"(graus)}.
-    Todo o EKF roda na thread do controlador.
-
-    O log (CSV + JSON com os waypoints) segue o formato do analisar_log.py.
-    controle = "ekf" (o controlador usa a pose do EKF) ou "odometria" (o controlador usa a
-    odometria e o EKF roda so para registro/comparacao).
-    """
-
     def __init__(self, ekf, visao=None, escala_odom=1.0, arquivo_log=None,
                  controle="ekf", waypoints=None, meta_extra=None):
         self.ekf = ekf

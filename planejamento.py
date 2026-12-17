@@ -19,11 +19,161 @@ def point_in_polygon(pt, poly):
 def point_in_any_polygon(pt, obstacles):
     return any(point_in_polygon(pt, poly) for poly in obstacles)
 
-def limitar_waypoints(caminho, max_pts=10):
-    if not caminho or len(caminho) <= max_pts:
+def _arestas(obstacles):
+    if not obstacles:
+        return np.empty((0, 2)), np.empty((0, 2))
+    return (np.vstack([np.asarray(p, float) for p in obstacles]),
+            np.vstack([np.roll(np.asarray(p, float), -1, axis=0) for p in obstacles]))
+
+
+def _dist_ponto_segmento(p, a, b):
+    ab = b - a
+    t = np.clip(((p - a) * ab).sum(-1) / np.maximum((ab * ab).sum(-1), 1e-12), 0.0, 1.0)
+    return np.hypot(*np.moveaxis(a + t[..., None] * ab - p, -1, 0))
+
+
+def _cruza(a, b, c, d):
+    def orient(p, q, r):
+        return ((q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1]) -
+                (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0]))
+    return ((orient(a, b, c) * orient(a, b, d) <= 0) &
+            (orient(c, d, a) * orient(c, d, b) <= 0))
+
+
+def _segmento_livre(a, b, arestas, caminhos, folga=0.0):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    c, d = arestas
+    if len(c) == 0:
+        return True
+    if _cruza(a, b, c, d).any():
+        return False
+    if folga > 0:
+        dist = np.minimum.reduce([_dist_ponto_segmento(a, c, d), _dist_ponto_segmento(b, c, d),
+                                  _dist_ponto_segmento(c, a, b), _dist_ponto_segmento(d, a, b)])
+        if dist.min() < folga:
+            return False
+    meio = (a + b) / 2
+    return not any(p.contains_point(meio) for p in caminhos)
+
+
+def simplificar_caminho(caminho, obstacles, folga=0.0):
+    if not caminho or len(caminho) <= 2:
         return caminho
-    indices = np.linspace(0, len(caminho) - 1, max_pts).round().astype(int)
-    return [caminho[i] for i in indices]
+    arestas, caminhos = _arestas(obstacles), _caminhos(obstacles)
+    if len(arestas[0]):
+        dist = [float(_dist_ponto_segmento(np.asarray(p, float), *arestas).min()) for p in caminho]
+    else:
+        dist = [math.inf] * len(caminho)
+    saida, i, n = [caminho[0]], 0, len(caminho)
+    while i < n - 1:
+        j = n - 1
+        while j > i + 1 and not _segmento_livre(caminho[i], caminho[j], arestas, caminhos,
+                                                 min(folga, *dist[i:j + 1]) - 1e-9):
+            j -= 1
+        saida.append(caminho[j])
+        i = j
+    return saida
+
+
+def limitar_waypoints(caminho, obstacles, max_pts=10, folga=0.0):
+    simples = simplificar_caminho(caminho, obstacles, folga)
+    if simples and len(simples) > max_pts:
+        print(f"Aviso: o caminho precisa de {len(simples)} pontos (> {max_pts}) para desviar "
+              "dos obstaculos; mantendo todos.")
+    return simples
+
+
+def _densificar(caminho, passo):
+    saida = [tuple(caminho[0])]
+    for a, b in zip(caminho[:-1], caminho[1:]):
+        n = max(1, math.ceil(math.dist(a, b) / passo))
+        saida += [(a[0] + (b[0] - a[0]) * t / n, a[1] + (b[1] - a[1]) * t / n) for t in range(1, n + 1)]
+    return saida
+
+
+def _esticar(caminho, arestas, caminhos, folga, voltas=30, tol=3.0):
+    pts = [np.asarray(p, float) for p in caminho]
+    if len(pts) <= 2 or not len(arestas[0]):
+        return caminho
+    d = lambda p: float(_dist_ponto_segmento(p, *arestas).min())
+    for _ in range(voltas):
+        mudou = False
+        for k in range(1, len(pts) - 1):
+            u, v, w = pts[k - 1], pts[k], pts[k + 1]
+            req = min(folga, d(u), d(w)) - 1e-9
+            uw = w - u
+            alvo = u + np.clip(np.dot(v - u, uw) / max(np.dot(uw, uw), 1e-12), 0, 1) * uw
+            ok = lambda s: (_segmento_livre(tuple(u), tuple(v + s * (alvo - v)), arestas, caminhos, req)
+                            and _segmento_livre(tuple(v + s * (alvo - v)), tuple(w), arestas, caminhos, req))
+            lo, hi = 0.0, 1.0
+            if ok(1.0):
+                lo = 1.0
+            else:
+                for _ in range(12):
+                    meio = (lo + hi) / 2
+                    lo, hi = (meio, hi) if ok(meio) else (lo, meio)
+            if np.linalg.norm(lo * (alvo - v)) > 0.5:
+                pts[k] = v + lo * (alvo - v)
+                mudou = True
+        if not mudou:
+            break
+    dist = [d(p) for p in pts]
+    saida, i, n = [pts[0]], 0, len(pts)
+    while i < n - 1:
+        j = n - 1
+        while j > i + 1 and not _segmento_livre(tuple(pts[i]), tuple(pts[j]), arestas, caminhos,
+                                                 max(0.0, min(folga, *dist[i:j + 1]) - tol)):
+            j -= 1
+        saida.append(pts[j])
+        i = j
+    return [tuple(map(float, p)) for p in saida]
+
+
+def _ponto_livre_mais_proximo(p, livres, recuo=0.0):
+    F = np.asarray(livres, float)
+    m = np.minimum(recuo, (F[:, 2:] - F[:, :2]) / 2)
+    q = np.clip(np.asarray(p, float), F[:, :2] + m, F[:, 2:] - m)
+    return tuple(map(float, q[np.argmin(np.hypot(*(q - np.asarray(p, float)).T))]))
+
+
+def desviar_caminho(pontos, obstacles, bounds, max_depth, folga=0.0, mover_max=None):
+    pontos = [tuple(map(float, p)) for p in pontos]
+    tipos = ["dado"] * len(pontos)
+    if len(pontos) < 2 or not obstacles:
+        return pontos, tipos, []
+    arestas, caminhos, caixas = _arestas(obstacles), _caminhos(obstacles), _bboxes(obstacles)
+    dentro = lambda p: any(c.contains_point(p) for c in caminhos)
+    cache = {}
+
+    def arvore():
+        if not cache:
+            cache["tree"] = subdivide(bounds, obstacles, max_depth)
+            cache["livres"] = [f for f in collect_leaves(cache["tree"])
+                               if not _cell_intersects(f, caminhos, caixas)]
+        return cache["tree"], cache["livres"]
+
+    for k in range(1, len(pontos)):
+        if dentro(pontos[k]) and arvore()[1]:
+            q = _ponto_livre_mais_proximo(pontos[k], arvore()[1], folga)
+            if mover_max is None or math.dist(q, pontos[k]) <= mover_max:
+                pontos[k] = q
+                tipos[k] = "movido"
+
+    saida, tipos_saida, problemas = [pontos[0]], [tipos[0]], []
+    for k, (a, b) in enumerate(zip(pontos[:-1], pontos[1:])):
+        if not _segmento_livre(a, b, arestas, caminhos):
+            cam = (None if dentro(a) or dentro(b)
+                   else plan_on_quadtree(arvore()[0], obstacles, a, b)[0])
+            if cam:
+                cam = simplificar_caminho(_densificar(cam, 5.0), obstacles, folga)
+                for p in _esticar(_densificar(cam, 15.0), arestas, caminhos, folga)[1:-1]:
+                    saida.append(tuple(map(float, p)))
+                    tipos_saida.append("desvio")
+            else:
+                problemas.append(k)
+        saida.append(b)
+        tipos_saida.append(tipos[k + 1])
+    return saida, tipos_saida, problemas
 
 def converter_caminho_para_waypoints(caminho_metros, theta_final=0.0):
     waypoints = []
@@ -85,6 +235,9 @@ def plan_on_grid(grid, start, goal, resolution=0.1, bounds=None):
         for di, dj, passo in _VIZ_8:
             vi, vj = ai + di, aj + dj
             if not (0 <= vi < nx and 0 <= vj < ny) or not livre[vi, vj]:
+                continue
+            # diagonal so se as duas celulas ortogonais estiverem livres (nao corta quina)
+            if di and dj and not (livre[vi, aj] and livre[ai, vj]):
                 continue
             viz = (vi, vj)
             c = ca + passo
@@ -198,10 +351,12 @@ def plan_on_quadtree(tree, obstacles, start, goal):
                 heapq.heappush(fila, (c + h, v))
     if g not in pai:
         return None, livres
+    if s == g:
+        return [tuple(start), tuple(goal)], livres
 
     caminho = [tuple(goal)]
-    no = pai[g]
-    while no is not None and no != s:
+    no = g
+    while no is not None:
         caminho.append(tuple(centros[no]))
         no = pai[no]
     caminho.append(tuple(start))

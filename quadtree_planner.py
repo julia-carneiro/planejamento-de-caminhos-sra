@@ -14,7 +14,7 @@ from identificar_formas import (abrir_camera, detectar_robo, detectar_obstaculos
                                 obstaculos_fora_da_mesa, escala_pela_mesa)
 from calibracao import carregar_calibracao, pixel_para_real, real_para_pixel
 from planejamento import (build_grid, plan_on_grid, subdivide, plan_on_quadtree,
-                          limitar_waypoints,
+                          limitar_waypoints, desviar_caminho,
                           converter_caminho_para_waypoints)
 import RF_posicao_rv as rf
 import RF_postura_rv as rf_postura
@@ -26,7 +26,7 @@ RESOLUCAO = 15
 MAX_DEPTH = 7
 PORTA_SERIAL = RF_PORT
 BAUD_RATE = RF_BAUD
-TIMEOUT_POR_PONTO_S = 45.0
+TIMEOUT_POR_PONTO_S = 60.0
 W_MIN_GIRAR = 0.2                   # rad/s; abaixo disso o robo nao gira (zona morta)
 CONTROLADORES = {"posicao": rf, "postura": rf_postura}
 
@@ -44,8 +44,9 @@ rf.controlador_posicao = _com_w_minimo(rf.controlador_posicao)
 rf_postura.controlador_postura = _com_w_minimo(rf_postura.controlador_postura)
 TESTE_SEM_ROBO = False
 MAX_WAYPOINTS = 10
-RAIO_ROBO_PX = 40
-RAIO_EXCLUSAO_ROBO_PX = 60 # contornos dentro desse raio do robô são ignorados como obstáculo
+RAIO_ROBO_PX = 60
+RAIO_EXCLUSAO_ROBO_PX = 80 # contornos dentro desse raio do robô são ignorados como obstáculo
+FOLGA_ATALHO_PX = 10        # atalhos entre waypoints passam a pelo menos isso (~2 cm) dos obstaculos expandidos
 # ajuste com a escala_odom_sugerida do analisar_log.py
 FATOR_ODOMETRIA = 1.0 / 1.08
 
@@ -72,18 +73,6 @@ class MissaoAbortada(Exception):
 
 
 class ClienteRobo(rf._RobotClient):
-    """
-    Cliente serial do RF_posicao_rv (o arquivo do professor NAO e alterado).
-    Herda o _RobotClient e sobrescreve so dois metodos:
-      _handle_line: aceita <O,x,y,th,v,w> e <O,x,y,th,v,w,t_ms> e entrega cada
-                    amostra ao EKF;
-      get_state:    e o que rf.ir_para le a cada ciclo; com EKF devolve a pose
-                    CORRIGIDA no lugar da odometria. Tambem permite abortar a missao.
-    Colocado em <controlador>._robot, faz ir_para / ir_para_postura / executar_trajetoria
-    usarem o EKF (RF_posicao_rv ou RF_postura_rv).
-    controle="odometria": o EKF so registra; o controlador usa a odometria.
-    """
-
     def __init__(self, port, baud, localizador=None, controle="ekf"):
         super().__init__(port, baud)
         self.localizador = localizador
@@ -114,7 +103,6 @@ class ClienteRobo(rf._RobotClient):
             self.localizador.receber_odom(x, y, th, v, w, t)
 
     def _odom_valida(self, x, y, v, w):
-        """Descarta pacotes corrompidos pelo radio (saltos de posicao, v/w absurdos)."""
         if abs(v) > 1.0 or abs(w) > 6.0:
             self.odom_rejects += 1
             return False
@@ -148,7 +136,6 @@ class ClienteRobo(rf._RobotClient):
 
 
 def executar_com_plot_vivo(alvos, robo, ctrl, ax=None, ctx_ekf=None, print_s=1.0):
-    """Roda ctrl.executar_trajetoria numa thread; a thread principal mantem o plot vivo."""
     resultado = {"ok": False}
     loc = robo.localizador
     linha = None
@@ -186,15 +173,6 @@ def executar_com_plot_vivo(alvos, robo, ctrl, ax=None, ctx_ekf=None, print_s=1.0
 
 def enviar_para_robo(waypoints, porta, baud, ctx_ekf=None, ax=None, controle="ekf",
                      nome="planejado", frame=None, controlador="posicao"):
-    """
-    Controle pelo RF_posicao_rv.py (controlador de posicao do professor, 20 Hz):
-      <Z,x,y,th>  redefine a pose do robo (origem = posicao atual)
-      <V,v,w>     referencia de velocidade (+ keepalive a 10 Hz)
-      <P>         parada a cada waypoint atingido e no final
-    O robo transmite <O,x,y,th,v,w> (ou com t_ms), usado pelo EKF / controlador.
-    RF_posicao_rv.py / RF_postura_rv.py sao usados sem alteracoes: o ClienteRobo e
-    colocado em <controlador>._robot.
-    """
     def normalizar(wp):
         x, y, th = float(wp[0]), float(wp[1]), float(wp[2])
         return x, y, (th + 180.0) % 360.0 - 180.0
@@ -204,7 +182,9 @@ def enviar_para_robo(waypoints, porta, baud, ctx_ekf=None, ax=None, controle="ek
         print("Caminho curto demais para enviar.")
         return
 
-    inicio = pts[0]                          # o 1º ponto é a posição atual do robô
+    inicio = pts[0]                          # o 1º ponto é a posição atual do robô (marcador vermelho)
+    # EKF e odometria descrevem o CENTRO DO EIXO, que fica OFFSET_MARCADOR_M atras do marcador
+    x0, y0 = ekf_mod.centro_de(inicio[0], inicio[1], 0.0)   # robo sempre comeca olhando para +x
     ctrl = CONTROLADORES[controlador]
     if controlador == "postura":
         alvos = [(x, y, th) for x, y, th in pts[1:]]
@@ -213,7 +193,7 @@ def enviar_para_robo(waypoints, porta, baud, ctx_ekf=None, ax=None, controle="ek
 
     if TESTE_SEM_ROBO:
         print("\n[MODO TESTE] Pose inicial e waypoints do controlador de posição:")
-        print(f"  <Z,{inicio[0]:.4f},{inicio[1]:.4f},0.00>")
+        print(f"  <Z,{x0:.4f},{y0:.4f},0.00>")
         print(f"  controlador: {controlador.upper()}")
         for i, a in enumerate(alvos):
             print(f"  WP {i}: x={a[0]:.3f} y={a[1]:.3f}" + (f" th={a[2]:.1f}°" if len(a) == 3 else ""))
@@ -224,7 +204,7 @@ def enviar_para_robo(waypoints, porta, baud, ctx_ekf=None, ax=None, controle="ek
         visao = VisaoEKF(ctx_ekf["px_por_m"], ctx_ekf["origem"], ctx_ekf["marcos_px"], ctx_ekf["cantos_px"],
                          raio_exclusao_px=RAIO_EXCLUSAO_ROBO_PX, usar_rumo=USAR_RUMO_CAMERA,
                          contorno_mesa=ctx_ekf["contorno_mesa"])
-        filtro = EKF(inicio[0], inicio[1], 0.0)    # robo sempre comeca olhando para +x
+        filtro = EKF(x0, y0, 0.0)
         log = os.path.join(PASTA_LOGS, f"{nome}_{controlador}_{controle}_{time.strftime('%Y%m%d_%H%M%S')}.csv")
         loc = LocalizadorEKF(filtro, visao, escala_odom=ESCALA_ODOMETRIA, arquivo_log=log,
                              controle=controle, waypoints=[inicio[:2]] + alvos,
@@ -249,12 +229,12 @@ def enviar_para_robo(waypoints, porta, baud, ctx_ekf=None, ax=None, controle="ek
     robo.start()
     print(f"Ligado em {porta} a {baud} baud.")
     try:
-        robo.set_pose(inicio[0], inicio[1], 0.0)
+        robo.set_pose(x0, y0, 0.0)
         t_z = time.time()
         while time.time() - t_z < 3.0:
             time.sleep(0.1)
             p, _ = robo.get_state()
-            if math.hypot(p["x"] - inicio[0], p["y"] - inicio[1]) < 0.01 and abs(p["th"]) < 1.0:
+            if math.hypot(p["x"] - x0, p["y"] - y0) < 0.01 and abs(p["th"]) < 1.0:
                 break
         else:
             print("[AVISO] odometria nao confirmou o reset de pose (<Z>); seguindo mesmo assim.")
@@ -317,6 +297,9 @@ def interface_captura(imagem=None, so_robo=False):
     if so_robo:
         print("Posicione o robo de frente para a DIREITA da tela e tecle ENTER/ESPACO "
               "(q cancela).")
+    else:
+        print("Posicione o robo de frente para a DIREITA da tela (o EKF comeca com theta = 0); "
+              "botao direito = partida, esquerdo = destino.")
 
     def pronto(tecla):
         if not inicio_pixel:
@@ -398,8 +381,14 @@ def montar_ctx_ekf(px_por_m, start, obstaculos_brutos, contorno_mesa):
     return ctx_ekf
 
 
-def ler_waypoints_csv(caminho):
-    """Linhas 'x,y' ou 'x,y,th_graus' em metros; origem = partida, x = direita da tela."""
+def completar_theta(pts):
+    """(x, y, th ou None): th que falta = direcao para o ponto seguinte (0 no ultimo)."""
+    auto = converter_caminho_para_waypoints([p[:2] for p in pts])
+    return [(float(p[0]), float(p[1]), float(p[2]) if p[2] is not None else a[2])
+            for p, a in zip(pts, auto)]
+
+
+def ler_waypoints_csv(caminho, auto_th=True):
     pts = []
     with open(caminho, encoding="utf-8") as f:
         for n, linha in enumerate(f, 1):
@@ -412,10 +401,52 @@ def ler_waypoints_csv(caminho):
             pts.append(tuple(float(c) for c in campos))
     if not pts:
         raise ValueError(f"{caminho}: nenhum waypoint")
-    xy = [(0.0, 0.0)] + [p[:2] for p in pts]
-    auto = converter_caminho_para_waypoints(xy)
-    return [auto[0]] + [(p[0], p[1], p[2] if len(p) == 3 else auto[i + 1][2])
-                        for i, p in enumerate(pts)]
+    brutos = [(0.0, 0.0, None)] + [(p[0], p[1], p[2] if len(p) == 3 else None) for p in pts]
+    return completar_theta(brutos) if auto_th else brutos
+
+
+def preparar_tabela(pontos_csv, frame, start, obstaculos, contorno_mesa, px_por_m):
+    h, w = frame.shape[:2]
+    plano_csv_px = real_para_pixel([p[:2] for p in pontos_csv], px_por_m, start)
+    alerta = False
+    for (u, v), wp in zip(plano_csv_px[1:], pontos_csv[1:]):
+        if not (0 <= u < w and 0 <= v < h):
+            print(f"Aviso: waypoint ({wp[0]:.2f}, {wp[1]:.2f}) m fora da imagem.")
+            alerta = True
+        elif contorno_mesa is not None and cv2.pointPolygonTest(contorno_mesa, (float(u), float(v)), True) < RAIO_ROBO_PX:
+            print(f"Aviso: waypoint ({wp[0]:.2f}, {wp[1]:.2f}) m fora da mesa ou perto da borda.")
+            alerta = True
+
+    # um waypoint dentro da zona so e movido ate 2 raios; mais que isso mudaria o ensaio
+    caminho_px, tipos, problemas = desviar_caminho(plano_csv_px, obstaculos, (0, 0, w, h),
+                                                   MAX_DEPTH, folga=FOLGA_ATALHO_PX,
+                                                   mover_max=2 * RAIO_ROBO_PX)
+    raio_cm = 100 * RAIO_ROBO_PX / px_por_m
+
+    # volta para metros; pontos do CSV que nao mudaram usam o valor exato do arquivo
+    csv_iter = iter(pontos_csv)
+    metros = pixel_para_real(caminho_px, px_por_m, origem=start)
+    pts = []
+    for tipo, (x, y) in zip(tipos, metros):
+        if tipo == "desvio":
+            pts.append((x, y, None))
+            continue
+        p = next(csv_iter)
+        if tipo == "movido":
+            print(f"Aviso: waypoint ({p[0]:.2f}, {p[1]:.2f}) m estava a menos de {raio_cm:.0f} cm "
+                  f"de um obstaculo; movido para ({x:.2f}, {y:.2f}) m.")
+            alerta = True
+        pts.append(p if tipo == "dado" else (x, y, p[2]))
+    for k in problemas:
+        a, b = pontos_csv[k], pontos_csv[k + 1]
+        print(f"Aviso: o trecho ({a[0]:.2f}, {a[1]:.2f}) -> ({b[0]:.2f}, {b[1]:.2f}) m passa a menos "
+              f"de {raio_cm:.0f} cm de um obstaculo e nao deu para desviar (ponto dentro da "
+              "zona de exclusao ou sem caminho livre); fica reto.")
+        alerta = True
+    if tipos.count("desvio"):
+        print(f"Desvio: {tipos.count('desvio')} ponto(s) inserido(s) para o robo passar a pelo menos "
+              f"{raio_cm:.0f} cm (RAIO_ROBO_PX = {RAIO_ROBO_PX} px) da borda dos obstaculos.")
+    return completar_theta(pts), caminho_px, plano_csv_px, alerta
 
 
 def main_planejamento(args):
@@ -439,7 +470,8 @@ def main_planejamento(args):
     if caminho_qt:
         px_por_m = carregar_calibracao(frame, escala_mesa)
         if px_por_m is not None:
-            caminho = limitar_waypoints(caminho_qt, max_pts=MAX_WAYPOINTS + 1)
+            caminho = limitar_waypoints(caminho_qt, obstaculos, max_pts=MAX_WAYPOINTS + 1,
+                                        folga=FOLGA_ATALHO_PX)
             caminho_metros = pixel_para_real(caminho, px_por_m, origem=start)
             if USAR_EKF:
                 ctx_ekf = montar_ctx_ekf(px_por_m, start, obstaculos_brutos, contorno_mesa)
@@ -465,7 +497,7 @@ def main_planejamento(args):
 
 def main_waypoints(args):
     try:
-        waypoints = ler_waypoints_csv(args.waypoints)
+        pontos_csv = ler_waypoints_csv(args.waypoints, auto_th=False)
     except (OSError, ValueError) as e:
         print(f"Erro lendo waypoints: {e}")
         return
@@ -473,34 +505,31 @@ def main_waypoints(args):
     if frame is None or start is None:
         return
 
-    contorno_mesa, obstaculos_brutos, _, escala_mesa = analisar_cena(frame, start)
+    contorno_mesa, obstaculos_brutos, obstaculos, escala_mesa = analisar_cena(frame, start)
     px_por_m = carregar_calibracao(frame, escala_mesa)
     if px_por_m is None:
         return
     ctx_ekf = montar_ctx_ekf(px_por_m, start, obstaculos_brutos, contorno_mesa)
 
-    plano_px = real_para_pixel([w[:2] for w in waypoints], px_por_m, start)
-    h, w = frame.shape[:2]
-    fora = False
-    for (u, v), wp in zip(plano_px, waypoints):
-        if not (0 <= u < w and 0 <= v < h):
-            print(f"Aviso: waypoint ({wp[0]:.2f}, {wp[1]:.2f}) m fora da imagem.")
-            fora = True
-        elif contorno_mesa is not None and cv2.pointPolygonTest(contorno_mesa, (float(u), float(v)), True) < RAIO_ROBO_PX:
-            print(f"Aviso: waypoint ({wp[0]:.2f}, {wp[1]:.2f}) m fora da mesa ou perto da borda.")
-            fora = True
-    print("\nWaypoints (m, referencial da partida):")
+    waypoints, caminho_px, plano_csv_px, fora = preparar_tabela(
+        pontos_csv, frame, start, obstaculos, contorno_mesa, px_por_m)
+    print("\nWaypoints enviados (m, referencial da partida):")
     for i, (x, y, th) in enumerate(waypoints):
         print(f"  {i}: x={x:+.3f} y={y:+.3f} th={th:+6.1f}°")
 
     fig, ax = plt.subplots(figsize=(10, 6))
     ax.imshow(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    for i, poly in enumerate(obstaculos):
+        ax.fill(poly[:, 0], poly[:, 1], color="red", alpha=0.25,
+                label="zona de exclusão (raio do robô)" if i == 0 else None)
     for poly in obstaculos_brutos:
         ax.fill(poly[:, 0], poly[:, 1], color="darkred", alpha=0.5)
     if contorno_mesa is not None:
         cm = contorno_mesa.reshape(-1, 2)
         ax.plot(*zip(*cm, cm[0]), "y-", linewidth=1, label="mesa")
-    ax.plot(*zip(*plano_px), "c--o", linewidth=1.5, markersize=5, label="waypoints")
+    if [tuple(map(float, p)) for p in plano_csv_px] != list(caminho_px):
+        ax.plot(*zip(*plano_csv_px), ":", color="gray", linewidth=1.2, label="waypoints do CSV")
+    ax.plot(*zip(*caminho_px), "c--o", linewidth=1.5, markersize=5, label="waypoints enviados")
     marcos = [m[:2] for m in ctx_ekf["marcos_px"]] + list(ctx_ekf["cantos_px"])
     if marcos:
         ax.plot(*zip(*marcos), "k*", markersize=12, label="marcos EKF")
@@ -513,7 +542,7 @@ def main_waypoints(args):
     plt.pause(0.5)
 
     if not TESTE_SEM_ROBO:
-        msg = "ATENCAO: ha waypoints fora da mesa. " if fora else ""
+        msg = "ATENCAO: ha waypoints fora da mesa ou trechos sem desvio (ver avisos). " if fora else ""
         if input(f"{msg}Enviar ao robo? [s/N] ").strip().lower() != "s":
             print("Cancelado.")
             return
